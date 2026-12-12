@@ -175,6 +175,26 @@ export interface Translations {
   delayedCountLabel: string;
   puncturedCountLabel: string;
   accidentsCountLabel: string;
+  driverPhoto: string;
+  uploadDriverPhotoHint: string;
+  uploadLicenseChoiceHint: string;
+  photoSourcePromptTitle: string;
+  photoSourcePromptDesc: string;
+  uploadExistingFile: string;
+  captureMobileCamera: string;
+  capturePhotoBtn: string;
+  viewProfileBtn: string;
+  driverProfileTitle: string;
+  editProfileBtn: string;
+  saveProfileBtn: string;
+  cancelBtn: string;
+  profileSavedMsg: string;
+  notificationsBtn: string;
+  notificationsTitle: string;
+  noNotificationsText: string;
+  markAllReadBtn: string;
+  clearAllBtn: string;
+  updatedFieldsLabel: string;
   incidentLabels: Record<BusIncidentStatus, string>;
 }
 
@@ -373,6 +393,27 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     delayedCountLabel: 'Delayed',
     puncturedCountLabel: 'Punctured',
     accidentsCountLabel: 'Accidents',
+    driverPhoto: 'Driver Photo',
+    uploadDriverPhotoHint: 'Add driver photo (Existing file or Camera)',
+    uploadLicenseChoiceHint: 'Add driving licence photo (Existing file or Camera)',
+    photoSourcePromptTitle: 'Select Photo Source',
+    photoSourcePromptDesc:
+      'Would you like to upload a photo from your existing files or capture a new photo through your mobile camera?',
+    uploadExistingFile: 'Upload Existing File',
+    captureMobileCamera: 'Capture via Camera',
+    capturePhotoBtn: 'Capture Photo',
+    viewProfileBtn: 'View Profile',
+    driverProfileTitle: 'Driver Profile',
+    editProfileBtn: 'Edit',
+    saveProfileBtn: 'Save Changes',
+    cancelBtn: 'Cancel',
+    profileSavedMsg: 'Profile updated successfully and notified to Admin.',
+    notificationsBtn: 'Notifications',
+    notificationsTitle: 'Driver Profile Notifications',
+    noNotificationsText: 'No profile update notifications from drivers yet.',
+    markAllReadBtn: 'Mark All Read',
+    clearAllBtn: 'Clear All',
+    updatedFieldsLabel: 'Updated Details',
     incidentLabels: {
       Normal: 'Normal',
       Delayed: 'Delayed',
@@ -578,6 +619,27 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     delayedCountLabel: 'ವಿಳಂಬ (Delayed)',
     puncturedCountLabel: 'ಪಂಕ್ಚರ್ (Punctured)',
     accidentsCountLabel: 'ಅಪಘಾತ (Accidents)',
+    driverPhoto: 'ಚಾಲಕರ ಫೋಟೋ',
+    uploadDriverPhotoHint: 'ಚಾಲಕರ ಫೋಟೋ ಸೇರಿಸಿ (ಫೈಲ್ ಅಥವಾ ಕ್ಯಾಮೆರಾ)',
+    uploadLicenseChoiceHint: 'ಡ್ರೈವಿಂಗ್ ಲೈಸೆನ್ಸ್ ಫೋಟೋ ಸೇರಿಸಿ (ಫೈಲ್ ಅಥವಾ ಕ್ಯಾಮೆರಾ)',
+    photoSourcePromptTitle: 'ಫೋಟೋ ಆಯ್ಕೆ ವಿಧಾನ',
+    photoSourcePromptDesc:
+      'ನೀವು ನಿಮ್ಮ ಫೋನ್‌ನಲ್ಲಿರುವ ಫೈಲ್‌ನಿಂದ ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮಾಡಲು ಬಯಸುತ್ತೀರಾ ಅಥವಾ ಮೊಬೈಲ್ ಕ್ಯಾಮೆರಾ ಮೂಲಕ ಫೋಟೋ ತೆಗೆಯಲು ಬಯಸುತ್ತೀರಾ?',
+    uploadExistingFile: 'ಹಳೆಯ ಫೈಲ್ ಅಪ್‌ಲೋಡ್ ಮಾಡಿ',
+    captureMobileCamera: 'ಕ್ಯಾಮೆರಾ ಮೂಲಕ ಫೋಟೋ ತೆಗೆಯಿರಿ',
+    capturePhotoBtn: 'ಫೋಟೋ ತೆಗೆಯಿರಿ',
+    viewProfileBtn: 'ಪ್ರೊಫೈಲ್ ನೋಡಿ',
+    driverProfileTitle: 'ಚಾಲಕರ ಪ್ರೊಫೈಲ್',
+    editProfileBtn: 'ತಿದ್ದುಪಡಿ',
+    saveProfileBtn: 'ಬದಲಾವಣೆಗಳನ್ನು ಉಳಿಸಿ',
+    cancelBtn: 'ರದ್ದುಮಾಡಿ',
+    profileSavedMsg: 'ಪ್ರೊಫೈಲ್ ನವೀಕರಿಸಲಾಗಿದೆ ಮತ್ತು ಅಡ್ಮಿನ್‌ಗೆ ತಿಳಿಸಲಾಗಿದೆ.',
+    notificationsBtn: 'ಸೂಚನೆಗಳು',
+    notificationsTitle: 'ಚಾಲಕರ ಪ್ರೊಫೈಲ್ ನವೀಕರಣಗಳು',
+    noNotificationsText: 'ಚಾಲಕರಿಂದ ಯಾವುದೇ ಪ್ರೊಫೈಲ್ ನವೀಕರಣ ಸೂಚನೆಗಳು ಬಂದಿಲ್ಲ.',
+    markAllReadBtn: 'ಎಲ್ಲಾ ಓದಿದಂತೆ ಗುರುತಿಸಿ',
+    clearAllBtn: 'ಎಲ್ಲಾ ತೆರವುಗೊಳಿಸಿ',
+    updatedFieldsLabel: 'ಬದಲಾಯಿಸಿದ ವಿವರಗಳು',
     incidentLabels: {
       Normal: 'ಸಾಮಾನ್ಯ',
       Delayed: 'ವಿಳಂಬ',

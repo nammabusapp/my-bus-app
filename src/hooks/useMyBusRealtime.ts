@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isSupabaseClientConfigured, supabase } from '../lib/supabase';
 import {
+  AdminNotification,
   BusApproachingAlert,
   BusIncidentStatus,
   BusTiming,
@@ -73,6 +74,9 @@ export function useMyBusRealtime({
   const [timings, setTimings] = useState<BusTiming[]>([]);
   const [liveBuses, setLiveBuses] = useState<LiveBus[]>([]);
   const [stoppedAlerts, setStoppedAlerts] = useState<StoppedBusAlert[]>([]);
+  const [adminNotifications, setAdminNotifications] = useState<
+    AdminNotification[]
+  >([]);
   const [stats, setStats] = useState<FleetStats>({
     activeUsers: 0,
     activeDrivers: 0,
@@ -100,13 +104,24 @@ export function useMyBusRealtime({
   const fetchStoppedAlertsHttp = useCallback(async () => {
     if (role !== 'admin' || !adminToken) return;
     try {
-      const res = await fetch('/api/admin/stopped-alerts', {
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
-      if (res.ok) {
-        const data = await res.json();
+      const [alertsRes, notifRes] = await Promise.all([
+        fetch('/api/admin/stopped-alerts', {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        fetch('/api/admin/notifications', {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+      ]);
+      if (alertsRes.ok) {
+        const data = await alertsRes.json();
         if (Array.isArray(data.alerts)) {
           setStoppedAlerts(data.alerts);
+        }
+      }
+      if (notifRes.ok) {
+        const notifData = await notifRes.json();
+        if (Array.isArray(notifData.notifications)) {
+          setAdminNotifications(notifData.notifications);
         }
       }
     } catch {
@@ -204,6 +219,7 @@ export function useMyBusRealtime({
       const params = new URLSearchParams({ role, sessionId });
       if (driverId) params.set('driverId', driverId);
       if (role === 'driver' && driverToken) params.set('token', driverToken);
+      if (role === 'admin' && adminToken) params.set('token', adminToken);
 
       const ws = new WebSocket(
         `${protocol}//${window.location.host}/ws?${params.toString()}`
@@ -226,6 +242,9 @@ export function useMyBusRealtime({
             if (msg.stats) setStats(msg.stats);
             if (Array.isArray(msg.stoppedAlerts)) {
               setStoppedAlerts(msg.stoppedAlerts);
+            }
+            if (Array.isArray(msg.adminNotifications)) {
+              setAdminNotifications(msg.adminNotifications);
             }
             if (
               typeof msg.adminStopNotice === 'string' &&
@@ -260,6 +279,11 @@ export function useMyBusRealtime({
             Array.isArray(msg.alerts)
           ) {
             setStoppedAlerts(msg.alerts);
+          } else if (
+            msg.type === 'admin:notifications' &&
+            Array.isArray(msg.notifications)
+          ) {
+            setAdminNotifications(msg.notifications);
           } else if (msg.type === 'stats:update' && msg.stats) {
             setStats(msg.stats);
           } else if (msg.type === 'drivers:updated') {
@@ -313,7 +337,7 @@ export function useMyBusRealtime({
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [role, driverId, driverToken, flushPendingLocation]);
+  }, [role, driverId, driverToken, adminToken, flushPendingLocation]);
 
   useEffect(() => {
     if (!isSupabaseClientConfigured || !supabase) return;
@@ -565,6 +589,7 @@ export function useMyBusRealtime({
     timings,
     liveBuses,
     stoppedAlerts,
+    adminNotifications,
     stats,
     loading,
     connected,

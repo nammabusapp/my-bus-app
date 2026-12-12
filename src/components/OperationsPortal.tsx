@@ -4,7 +4,9 @@ import {
   ArrowLeft,
   BadgeCheck,
   BarChart3,
+  Bell,
   Bus,
+  Camera,
   CheckCircle2,
   Clock,
   Compass,
@@ -12,6 +14,7 @@ import {
   Edit3,
   Eye,
   FileCheck,
+  FolderOpen,
   ImagePlus,
   Keyboard,
   LogOut,
@@ -21,10 +24,12 @@ import {
   Plus,
   Radio,
   RotateCcw,
+  Save,
   Search,
   ShieldCheck,
   Square,
   Trash2,
+  User,
   UserCheck,
   UserPlus,
   UserX,
@@ -110,8 +115,8 @@ function resolveGpsSpeedMs(
   return 0;
 }
 
-async function compressLicenseImage(file: File): Promise<string> {
-  if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+async function compressImageFile(file: File): Promise<string> {
+  if (file.type && !file.type.startsWith('image/')) {
     throw new Error('Please upload a PNG, JPG, or WebP image.');
   }
   const objectUrl = URL.createObjectURL(file);
@@ -122,7 +127,7 @@ async function compressLicenseImage(file: File): Promise<string> {
       el.onerror = () => reject(new Error('Could not read image file.'));
       el.src = objectUrl;
     });
-    const maxDim = 1000;
+    const maxDim = 900;
     const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
     const width = Math.max(1, Math.round(img.width * scale));
     const height = Math.max(1, Math.round(img.height * scale));
@@ -132,8 +137,8 @@ async function compressLicenseImage(file: File): Promise<string> {
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas unavailable.');
     ctx.drawImage(img, 0, 0, width, height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-    if (dataUrl.length > 1_400_000) {
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    if (dataUrl.length > 1_200_000) {
       throw new Error('Image is still too large after compression.');
     }
     return dataUrl;
@@ -249,9 +254,41 @@ export function OperationsPortal({
   const [licenseNumberInput, setLicenseNumberInput] = useState('');
   const [licenseImageData, setLicenseImageData] = useState('');
   const [licenseUploadError, setLicenseUploadError] = useState<string | null>(null);
+  const [driverPhotoData, setDriverPhotoData] = useState('');
+  const [driverPhotoError, setDriverPhotoError] = useState<string | null>(null);
   const [driverAuthError, setDriverAuthError] = useState<string | null>(null);
   const [driverAuthNotice, setDriverAuthNotice] = useState<string | null>(null);
   const [driverAuthLoading, setDriverAuthLoading] = useState(false);
+
+  // Photo source picker (File vs Mobile Camera) & Live Camera Capture Modal
+  type PhotoPickerTarget =
+    | 'registerDriverPhoto'
+    | 'registerLicensePhoto'
+    | 'editDriverPhoto';
+  const [photoPickerTarget, setPhotoPickerTarget] =
+    useState<PhotoPickerTarget | null>(null);
+  const [cameraStreamTarget, setCameraStreamTarget] =
+    useState<PhotoPickerTarget | null>(null);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const photoFileInputRef = useRef<HTMLInputElement | null>(null);
+  const photoCameraInputRef = useRef<HTMLInputElement | null>(null);
+  const activePhotoTargetRef = useRef<PhotoPickerTarget | null>(null);
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+
+  // Driver Profile View / Edit Modal State
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [profileEditing, setProfileEditing] = useState(false);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const [profileNotice, setProfileNotice] = useState<string | null>(null);
+  const [profileForm, setProfileForm] = useState({
+    name: '',
+    busNo: '',
+    phone: '',
+    licenseNumber: '',
+    driverPhoto: '',
+  });
 
   const [permissionStatus, setPermissionStatus] = useState<
     'idle' | 'requesting' | 'granted' | 'denied'
@@ -341,6 +378,7 @@ export function OperationsPortal({
   const [previewLicenseDriver, setPreviewLicenseDriver] =
     useState<DriverRecord | null>(null);
   const [reviewingDriverId, setReviewingDriverId] = useState<string | null>(null);
+  const [adminNotificationsOpen, setAdminNotificationsOpen] = useState(false);
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [formState, setFormState] = useState<TimingFormState>(EMPTY_FORM);
@@ -494,6 +532,7 @@ export function OperationsPortal({
     setAdminEndPointLoc(null);
     setAdminRoadRoute(null);
     setAdminFallbackPolyline(undefined);
+    setAdminNotificationsOpen(false);
     setAdminSubView('dashboard');
   }, []);
 
@@ -549,6 +588,7 @@ export function OperationsPortal({
     timings,
     liveBuses,
     stoppedAlerts,
+    adminNotifications,
     sendDriverLocation,
     sendDriverStatus,
     sendDriverStop,
@@ -913,19 +953,237 @@ export function OperationsPortal({
     return () => window.clearInterval(timer);
   }, [isSharing, driver, handleIncomingGpsPosition]);
 
-  const handleLicenseFileChange = async (
+  const applyCompressedPhotoToTarget = useCallback(
+    (target: PhotoPickerTarget | null, dataUrl: string) => {
+      if (!target) return;
+      if (target === 'registerDriverPhoto') {
+        setDriverPhotoError(null);
+        setDriverPhotoData(dataUrl);
+      } else if (target === 'registerLicensePhoto') {
+        setLicenseUploadError(null);
+        setLicenseImageData(dataUrl);
+      } else if (target === 'editDriverPhoto') {
+        setProfileError(null);
+        setProfileForm((prev) => ({ ...prev, driverPhoto: dataUrl }));
+      }
+    },
+    []
+  );
+
+  const setPhotoErrorForTarget = useCallback(
+    (target: PhotoPickerTarget | null, message: string) => {
+      if (target === 'registerDriverPhoto') {
+        setDriverPhotoError(message);
+      } else if (target === 'registerLicensePhoto') {
+        setLicenseUploadError(message);
+      } else if (target === 'editDriverPhoto') {
+        setProfileError(message);
+      }
+    },
+    []
+  );
+
+  const handlePhotoInputChange = async (
     e: React.ChangeEvent<HTMLInputElement>
   ) => {
     const file = e.target.files?.[0];
-    setLicenseUploadError(null);
-    if (!file) return;
+    e.target.value = '';
+    const target = activePhotoTargetRef.current;
+    if (!file || !target) return;
     try {
-      const compressed = await compressLicenseImage(file);
-      setLicenseImageData(compressed);
+      const compressed = await compressImageFile(file);
+      applyCompressedPhotoToTarget(target, compressed);
     } catch (err) {
-      setLicenseUploadError(
-        err instanceof Error ? err.message : 'Invalid driving licence image.'
+      setPhotoErrorForTarget(
+        target,
+        err instanceof Error ? err.message : 'Invalid image file.'
       );
+    }
+  };
+
+  const stopCameraStream = useCallback(() => {
+    if (cameraStreamRef.current) {
+      cameraStreamRef.current.getTracks().forEach((tr) => tr.stop());
+      cameraStreamRef.current = null;
+    }
+    if (cameraVideoRef.current) {
+      cameraVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!cameraStreamTarget) {
+      stopCameraStream();
+      return;
+    }
+    let cancelled = false;
+    setCameraError(null);
+    const facingMode =
+      cameraStreamTarget === 'registerLicensePhoto' ? 'environment' : 'user';
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError(
+        lang === 'kn'
+          ? 'ಈ ಬ್ರೌಸರ್‌ನಲ್ಲಿ ಕ್ಯಾಮೆರಾ ಪ್ರಿವ್ಯೂ ಲಭ್ಯವಿಲ್ಲ. ಕೆಳಗಿನ ಬಟನ್ ಒತ್ತಿ ಫೋಟೋ ಆಯ್ಕೆಮಾಡಿ.'
+          : 'Live camera preview is unavailable in this browser. Use the button below to capture or pick a file.'
+      );
+      return;
+    }
+    void navigator.mediaDevices
+      .getUserMedia({ video: { facingMode }, audio: false })
+      .then((stream) => {
+        if (cancelled) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
+        cameraStreamRef.current = stream;
+        if (cameraVideoRef.current) {
+          cameraVideoRef.current.srcObject = stream;
+          void cameraVideoRef.current.play().catch(() => {});
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCameraError(
+            lang === 'kn'
+              ? 'ಕ್ಯಾಮೆರಾ ಪ್ರವೇಶ ಸಿಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಕೆಳಗಿನ ಬಟನ್ ಮೂಲಕ ಸಾಧನದ ಕ್ಯಾಮೆರಾ ಅಥವಾ ಫೈಲ್ ಆಯ್ಕೆಮಾಡಿ.'
+              : 'Could not access live camera in this tab. Use the button below to open your device camera or choose a file.'
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      stopCameraStream();
+    };
+  }, [cameraStreamTarget, lang, stopCameraStream]);
+
+  const handleCaptureFromLiveCamera = () => {
+    const video = cameraVideoRef.current;
+    const target = cameraStreamTarget;
+    if (!video || !target || !video.videoWidth || !video.videoHeight) {
+      return;
+    }
+    const maxDim = 900;
+    const scale = Math.min(1, maxDim / Math.max(video.videoWidth, video.videoHeight));
+    const width = Math.max(1, Math.round(video.videoWidth * scale));
+    const height = Math.max(1, Math.round(video.videoHeight * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(video, 0, 0, width, height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+    if (dataUrl.length > 1_200_000) {
+      setCameraError('Captured image is too large.');
+      return;
+    }
+    applyCompressedPhotoToTarget(target, dataUrl);
+    setCameraStreamTarget(null);
+  };
+
+  const openPhotoSourcePicker = (target: PhotoPickerTarget) => {
+    activePhotoTargetRef.current = target;
+    setPhotoPickerTarget(target);
+  };
+
+  const handleChooseExistingFile = () => {
+    const target = photoPickerTarget;
+    if (!target) return;
+    activePhotoTargetRef.current = target;
+    setPhotoPickerTarget(null);
+    photoFileInputRef.current?.click();
+  };
+
+  const handleChooseMobileCamera = () => {
+    const target = photoPickerTarget;
+    if (!target) return;
+    activePhotoTargetRef.current = target;
+    setPhotoPickerTarget(null);
+    const isMobileDevice =
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+      (navigator.maxTouchPoints > 1 &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches);
+    if (isMobileDevice || !navigator.mediaDevices?.getUserMedia) {
+      if (photoCameraInputRef.current) {
+        photoCameraInputRef.current.setAttribute(
+          'capture',
+          target === 'registerLicensePhoto' ? 'environment' : 'user'
+        );
+        photoCameraInputRef.current.click();
+      }
+    } else {
+      setCameraStreamTarget(target);
+    }
+  };
+
+  const openDriverProfileModal = () => {
+    if (!driver) return;
+    setProfileForm({
+      name: driver.name || '',
+      busNo: driver.busNo || '',
+      phone: driver.phone || '',
+      licenseNumber: driver.licenseNumber || '',
+      driverPhoto: driver.driverPhoto || '',
+    });
+    setProfileEditing(false);
+    setProfileError(null);
+    setProfileNotice(null);
+    setProfileModalOpen(true);
+  };
+
+  const handleSaveDriverProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!driver || !driverToken) return;
+    setProfileError(null);
+    setProfileNotice(null);
+    setProfileSaving(true);
+    try {
+      const res = await fetch('/api/driver/profile', {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${driverToken}`,
+        },
+        body: JSON.stringify({
+          name: profileForm.name,
+          busNo: profileForm.busNo,
+          phone: profileForm.phone,
+          licenseNumber: profileForm.licenseNumber,
+          driverPhoto: profileForm.driverPhoto,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setProfileError(data.error || 'Failed to update profile.');
+        return;
+      }
+      if (data.driver) {
+        const updatedDriver = data.driver as DriverProfile;
+        setDriver(updatedDriver);
+        try {
+          localStorage.setItem(
+            'mybus_driver_profile',
+            JSON.stringify(updatedDriver)
+          );
+        } catch {
+          // Ignore storage error
+        }
+        setProfileForm({
+          name: updatedDriver.name || '',
+          busNo: updatedDriver.busNo || '',
+          phone: updatedDriver.phone || '',
+          licenseNumber: updatedDriver.licenseNumber || '',
+          driverPhoto: updatedDriver.driverPhoto || '',
+        });
+      }
+      setProfileEditing(false);
+      setProfileNotice(t.profileSavedMsg);
+    } catch {
+      setProfileError('Network error while saving profile.');
+    } finally {
+      setProfileSaving(false);
     }
   };
 
@@ -951,6 +1209,7 @@ export function OperationsPortal({
               pin: pinInput,
               licenseNumber: licenseNumberInput,
               licenseImage: licenseImageData,
+              driverPhoto: driverPhotoData,
             };
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -976,6 +1235,9 @@ export function OperationsPortal({
         setPhoneInput('');
         setLicenseNumberInput('');
         setLicenseImageData('');
+        setDriverPhotoData('');
+        setDriverPhotoError(null);
+        setLicenseUploadError(null);
         setPinInput('');
         setDriverAuthMode('login');
         setDriverAuthLoading(false);
@@ -1373,6 +1635,10 @@ export function OperationsPortal({
     setDriverToken(null);
     setDriver(null);
     setDriverStep('login');
+    setProfileModalOpen(false);
+    setProfileEditing(false);
+    setPhotoPickerTarget(null);
+    setCameraStreamTarget(null);
     setCompletedTours([]);
     setShowCompletedTours(false);
     setTourLoadedBanner(null);
@@ -1390,6 +1656,69 @@ export function OperationsPortal({
   };
 
   // --- ADMIN HANDLERS ---
+  const handleMarkNotificationRead = async (id?: string) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch('/api/admin/notifications/read', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(id ? { id } : {}),
+      });
+      if (res.status === 401) {
+        handleAdminLogout();
+        return;
+      }
+      if (res.ok) {
+        await refresh();
+      }
+    } catch {
+      // Handled gracefully
+    }
+  };
+
+  const handleDeleteNotification = async (id: string) => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch(
+        `/api/admin/notifications/${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }
+      );
+      if (res.status === 401) {
+        handleAdminLogout();
+        return;
+      }
+      if (res.ok) {
+        await refresh();
+      }
+    } catch {
+      // Handled gracefully
+    }
+  };
+
+  const handleClearAllNotifications = async () => {
+    if (!adminToken) return;
+    try {
+      const res = await fetch('/api/admin/notifications', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (res.status === 401) {
+        handleAdminLogout();
+        return;
+      }
+      if (res.ok) {
+        await refresh();
+      }
+    } catch {
+      // Handled gracefully
+    }
+  };
   const handleAdminLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAdminLoginError(null);
@@ -1940,6 +2269,9 @@ export function OperationsPortal({
                       setPhoneInput('');
                       setLicenseNumberInput('');
                       setLicenseImageData('');
+                      setDriverPhotoData('');
+                      setDriverPhotoError(null);
+                      setLicenseUploadError(null);
                     }}
                     className={`flex-1 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                       driverAuthMode === 'register'
@@ -2044,9 +2376,60 @@ export function OperationsPortal({
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                          {t.driverPhoto}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openPhotoSourcePicker('registerDriverPhoto')
+                          }
+                          className="w-full flex items-center justify-between gap-3 px-3.5 py-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-blue-500 transition-colors cursor-pointer text-left"
+                        >
+                          <span className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                            <Camera className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                            <span>
+                              {driverPhotoData
+                                ? lang === 'kn'
+                                  ? 'ಚಾಲಕರ ಫೋಟೋ ಲಗತ್ತಿಸಲಾಗಿದೆ (ಬದಲಾಯಿಸಲು ಒತ್ತಿರಿ)'
+                                  : 'Driver photo attached (click to replace)'
+                                : t.uploadDriverPhotoHint}
+                            </span>
+                          </span>
+                        </button>
+                        {driverPhotoError && (
+                          <p className="mt-1.5 text-xs text-red-600 dark:text-red-400">
+                            {driverPhotoError}
+                          </p>
+                        )}
+                        {driverPhotoData &&
+                          isSafeDataImageUrl(driverPhotoData) && (
+                            <div className="mt-2.5 flex items-center justify-between gap-3 p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950">
+                              <img
+                                src={driverPhotoData}
+                                alt="Driver photo preview"
+                                className="h-14 w-14 object-cover rounded-full border border-slate-200 dark:border-slate-700"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setDriverPhotoData('')}
+                                className="text-xs font-medium text-red-600 dark:text-red-400 hover:underline px-2 py-1 cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          )}
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                           {t.drivingLicensePhoto}
                         </label>
-                        <label className="flex items-center justify-between gap-3 px-3.5 py-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-blue-500 transition-colors cursor-pointer">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openPhotoSourcePicker('registerLicensePhoto')
+                          }
+                          className="w-full flex items-center justify-between gap-3 px-3.5 py-3 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-blue-500 transition-colors cursor-pointer text-left"
+                        >
                           <span className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
                             <ImagePlus className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                             <span>
@@ -2054,16 +2437,10 @@ export function OperationsPortal({
                                 ? lang === 'kn'
                                   ? 'ಲೈಸೆನ್ಸ್ ಫೋಟೋ ಲಗತ್ತಿಸಲಾಗಿದೆ (ಬದಲಾಯಿಸಲು ಒತ್ತಿರಿ)'
                                   : 'Driving licence attached (click to replace)'
-                                : t.uploadLicenseHint}
+                                : t.uploadLicenseChoiceHint}
                             </span>
                           </span>
-                          <input
-                            type="file"
-                            accept="image/png,image/jpeg,image/webp"
-                            onChange={handleLicenseFileChange}
-                            className="hidden"
-                          />
-                        </label>
+                        </button>
                         {licenseUploadError && (
                           <p className="mt-1.5 text-xs text-red-600 dark:text-red-400">
                             {licenseUploadError}
@@ -2129,14 +2506,34 @@ export function OperationsPortal({
             <div className="flex-1 flex items-center justify-center px-4 py-10">
               <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 text-center">
                 <div className="flex items-center justify-between mb-6 text-xs text-slate-500 dark:text-slate-400">
-                  <button
-                    type="button"
-                    onClick={handleDriverLogout}
-                    className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-slate-700 dark:text-slate-200 cursor-pointer"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>{t.signOut}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDriverLogout}
+                      className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      <ArrowLeft className="w-4 h-4" />
+                      <span>{t.signOut}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openDriverProfileModal}
+                      title={t.viewProfileBtn}
+                      aria-label={t.viewProfileBtn}
+                      className="w-10 h-10 rounded-full border-2 border-blue-600 dark:border-blue-400 bg-blue-50 dark:bg-blue-950/60 hover:ring-2 hover:ring-blue-500/40 overflow-hidden flex items-center justify-center shrink-0 cursor-pointer transition-all"
+                    >
+                      {driver.driverPhoto &&
+                      isSafeDataImageUrl(driver.driverPhoto) ? (
+                        <img
+                          src={driver.driverPhoto}
+                          alt={driver.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <User className="w-4 h-4 text-blue-700 dark:text-blue-300" />
+                      )}
+                    </button>
+                  </div>
                   <span className="font-mono">
                     {driver.driverId} · Bus {driver.busNo}
                   </span>
@@ -2268,6 +2665,25 @@ export function OperationsPortal({
                   >
                     <LogOut className="w-4 h-4" />
                     <span>{t.signOut}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={openDriverProfileModal}
+                    title={t.viewProfileBtn}
+                    aria-label={t.viewProfileBtn}
+                    className="w-11 h-11 rounded-full border-2 border-blue-600 dark:border-blue-400 bg-blue-50 dark:bg-blue-950/60 hover:ring-2 hover:ring-blue-500/40 overflow-hidden flex items-center justify-center shrink-0 cursor-pointer transition-all"
+                  >
+                    {driver.driverPhoto &&
+                    isSafeDataImageUrl(driver.driverPhoto) ? (
+                      <img
+                        src={driver.driverPhoto}
+                        alt={driver.name}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <User className="w-5 h-5 text-blue-700 dark:text-blue-300" />
+                    )}
                   </button>
                 </div>
               </div>
@@ -2962,14 +3378,34 @@ export function OperationsPortal({
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleAdminLogout}
-                  className="min-h-[44px] px-4 py-2 text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
-                >
-                  <LogOut className="w-4 h-4" />
-                  <span>{t.signOut}</span>
-                </button>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setAdminNotificationsOpen(true)}
+                    aria-label={t.notificationsBtn}
+                    title={t.notificationsBtn}
+                    className="relative min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Bell className="w-4 h-4 text-slate-700 dark:text-slate-200" />
+                    <span className="hidden sm:inline">
+                      {t.notificationsBtn}
+                    </span>
+                    {adminNotifications.filter((n) => !n.read).length > 0 && (
+                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+                        {adminNotifications.filter((n) => !n.read).length}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleAdminLogout}
+                    className="min-h-[44px] px-4 py-2 text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <LogOut className="w-4 h-4" />
+                    <span>{t.signOut}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -3712,30 +4148,44 @@ export function OperationsPortal({
                           >
                             <div className="space-y-3">
                               <div className="flex items-start justify-between gap-3">
-                                <div>
-                                  <div className="flex items-center gap-2">
-                                    <span className="font-mono text-sm font-bold text-blue-700 dark:text-blue-400">
-                                      {drv.driverId}
-                                    </span>
-                                    <span className="text-xs font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                                      {t.pending}
-                                    </span>
+                                <div className="flex items-start gap-3">
+                                  {drv.driverPhoto &&
+                                  isSafeDataImageUrl(drv.driverPhoto) ? (
+                                    <img
+                                      src={drv.driverPhoto}
+                                      alt={drv.name}
+                                      className="w-12 h-12 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-12 h-12 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 flex items-center justify-center shrink-0">
+                                      <User className="w-5 h-5" />
+                                    </div>
+                                  )}
+                                  <div>
+                                    <div className="flex items-center gap-2">
+                                      <span className="font-mono text-sm font-bold text-blue-700 dark:text-blue-400">
+                                        {drv.driverId}
+                                      </span>
+                                      <span className="text-xs font-semibold px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                                        {t.pending}
+                                      </span>
+                                    </div>
+                                    <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">
+                                      {drv.name}
+                                    </h3>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400">
+                                      Bus No:{' '}
+                                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
+                                        {drv.busNo}
+                                      </span>
+                                    </p>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                      {t.mobileNumber}:{' '}
+                                      <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
+                                        {drv.phone || '—'}
+                                      </span>
+                                    </p>
                                   </div>
-                                  <h3 className="text-base font-bold text-slate-900 dark:text-white mt-1">
-                                    {drv.name}
-                                  </h3>
-                                  <p className="text-xs text-slate-600 dark:text-slate-400">
-                                    Bus No:{' '}
-                                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
-                                      {drv.busNo}
-                                    </span>
-                                  </p>
-                                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                                    {t.mobileNumber}:{' '}
-                                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
-                                      {drv.phone || '—'}
-                                    </span>
-                                  </p>
                                 </div>
                                 <span className="text-[11px] font-mono text-slate-400">
                                   {new Date(drv.createdAt).toLocaleDateString()}
@@ -3966,7 +4416,19 @@ export function OperationsPortal({
                                       {drv.driverId}
                                     </td>
                                     <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white whitespace-nowrap">
-                                      <div className="flex items-center gap-2">
+                                      <div className="flex items-center gap-2.5">
+                                        {drv.driverPhoto &&
+                                        isSafeDataImageUrl(drv.driverPhoto) ? (
+                                          <img
+                                            src={drv.driverPhoto}
+                                            alt={drv.name}
+                                            className="w-8 h-8 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                                          />
+                                        ) : (
+                                          <div className="w-8 h-8 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center shrink-0">
+                                            <User className="w-4 h-4" />
+                                          </div>
+                                        )}
                                         <span>{drv.name}</span>
                                         {isLiveNow && (
                                           <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
@@ -4454,6 +4916,572 @@ export function OperationsPortal({
             </div>
           )}
         </main>
+      )}
+
+      {/* Hidden inputs shared for Existing File vs Mobile Camera capture */}
+      <input
+        ref={photoFileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp"
+        onChange={handlePhotoInputChange}
+        className="hidden"
+      />
+      <input
+        ref={photoCameraInputRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        onChange={handlePhotoInputChange}
+        className="hidden"
+      />
+
+      {/* Photo Source Chooser Modal (Upload Existing File vs Capture via Camera) */}
+      {photoPickerTarget && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-sm w-full p-5 sm:p-6 shadow-2xl">
+            <div className="flex items-start justify-between gap-3 mb-3">
+              <div>
+                <h3 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
+                  {t.photoSourcePromptTitle}
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                  {t.photoSourcePromptDesc}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPhotoPickerTarget(null)}
+                aria-label={t.close}
+                className="min-w-[36px] min-h-[36px] rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 mt-4">
+              <button
+                type="button"
+                onClick={handleChooseExistingFile}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-blue-600 dark:hover:border-blue-500 text-slate-900 dark:text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <FolderOpen className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>{t.uploadExistingFile}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleChooseMobileCamera}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-sm font-semibold flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <Camera className="w-4 h-4" />
+                <span>{t.captureMobileCamera}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live Browser Camera Capture Modal (when using desktop/webcam camera) */}
+      {cameraStreamTarget && (
+        <div className="fixed inset-0 z-[70] bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-md w-full p-5 shadow-2xl">
+            <div className="flex items-center justify-between gap-3 mb-3">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Camera className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>{t.captureMobileCamera}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCameraStreamTarget(null)}
+                aria-label={t.close}
+                className="min-w-[36px] min-h-[36px] rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {cameraError ? (
+              <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-3">
+                <p>{cameraError}</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    activePhotoTargetRef.current = cameraStreamTarget;
+                    setCameraStreamTarget(null);
+                    photoCameraInputRef.current?.click();
+                  }}
+                  className="w-full min-h-[42px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold cursor-pointer"
+                >
+                  {t.uploadExistingFile}
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="rounded-xl overflow-hidden bg-slate-950 border border-slate-800 aspect-video flex items-center justify-center">
+                  <video
+                    ref={cameraVideoRef}
+                    playsInline
+                    muted
+                    autoPlay
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setCameraStreamTarget(null)}
+                    className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
+                  >
+                    {t.cancelBtn}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCaptureFromLiveCamera}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>{t.capturePhotoBtn}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Driver Profile Pop-up Modal (View & Edit Profile — excludes Licence Photo & PIN) */}
+      {profileModalOpen && driver && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border-2 border-blue-600 dark:border-blue-500 rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3 mb-4">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-12 h-12 rounded-full border-2 border-blue-600 dark:border-blue-400 bg-blue-50 dark:bg-blue-950/60 overflow-hidden flex items-center justify-center shrink-0">
+                  {(profileEditing
+                    ? profileForm.driverPhoto
+                    : driver.driverPhoto) &&
+                  isSafeDataImageUrl(
+                    profileEditing
+                      ? profileForm.driverPhoto
+                      : driver.driverPhoto || ''
+                  ) ? (
+                    <img
+                      src={
+                        profileEditing
+                          ? profileForm.driverPhoto
+                          : driver.driverPhoto
+                      }
+                      alt={driver.name}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <User className="w-6 h-6 text-blue-700 dark:text-blue-300" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-bold uppercase tracking-wider text-blue-700 dark:text-blue-400">
+                    {t.driverProfileTitle}
+                  </p>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white truncate">
+                    {driver.name}
+                  </h3>
+                  <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                    {driver.driverId}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!profileEditing && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileForm({
+                        name: driver.name || '',
+                        busNo: driver.busNo || '',
+                        phone: driver.phone || '',
+                        licenseNumber: driver.licenseNumber || '',
+                        driverPhoto: driver.driverPhoto || '',
+                      });
+                      setProfileError(null);
+                      setProfileNotice(null);
+                      setProfileEditing(true);
+                    }}
+                    className="min-h-[38px] px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>{t.editProfileBtn}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileEditing(false);
+                    setProfileModalOpen(false);
+                  }}
+                  aria-label={t.close}
+                  className="min-w-[38px] min-h-[38px] rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {profileNotice && (
+              <div className="mb-4 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                <span>{profileNotice}</span>
+              </div>
+            )}
+
+            {profileError && (
+              <div className="mb-4 p-3 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs font-medium text-red-700 dark:text-red-300">
+                {profileError}
+              </div>
+            )}
+
+            {!profileEditing ? (
+              <div className="space-y-3 text-sm bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {t.driverId}
+                  </span>
+                  <span className="font-mono font-bold text-slate-900 dark:text-white">
+                    {driver.driverId}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-slate-200/70 dark:border-slate-800">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {t.driverName}
+                  </span>
+                  <span className="font-semibold text-slate-900 dark:text-white">
+                    {driver.name}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-slate-200/70 dark:border-slate-800">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {t.assignedBusNo}
+                  </span>
+                  <span className="font-mono font-bold text-blue-700 dark:text-blue-400">
+                    {driver.busNo}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-slate-200/70 dark:border-slate-800">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {t.mobileNumber}
+                  </span>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                    {driver.phone || '—'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-slate-200/70 dark:border-slate-800">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {t.drivingLicenseNumber}
+                  </span>
+                  <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                    {driver.licenseNumber || '—'}
+                  </span>
+                </div>
+
+                <div className="flex items-center justify-between gap-3 pt-2.5 border-t border-slate-200/70 dark:border-slate-800">
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    {t.status}
+                  </span>
+                  <span className="text-xs font-semibold px-2.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                    {t.approved}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <form onSubmit={handleSaveDriverProfile} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    {t.driverPhoto}
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => openPhotoSourcePicker('editDriverPhoto')}
+                      className="min-h-[40px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-blue-500 text-xs font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Camera className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>
+                        {profileForm.driverPhoto
+                          ? lang === 'kn'
+                            ? 'ಫೋಟೋ ಬದಲಾಯಿಸಿ'
+                            : 'Change Photo'
+                          : t.uploadDriverPhotoHint}
+                      </span>
+                    </button>
+                    {profileForm.driverPhoto && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setProfileForm((prev) => ({
+                            ...prev,
+                            driverPhoto: '',
+                          }))
+                        }
+                        className="min-h-[40px] px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    {t.driverName}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={profileForm.name}
+                    onChange={(e) =>
+                      setProfileForm({ ...profileForm, name: e.target.value })
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {t.assignedBusNo}
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={profileForm.busNo}
+                      onChange={(e) =>
+                        setProfileForm({
+                          ...profileForm,
+                          busNo: e.target.value,
+                        })
+                      }
+                      className="w-full min-h-[42px] px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      {t.mobileNumber}
+                    </label>
+                    <input
+                      type="tel"
+                      required
+                      value={profileForm.phone}
+                      onChange={(e) =>
+                        setProfileForm({
+                          ...profileForm,
+                          phone: e.target.value,
+                        })
+                      }
+                      className="w-full min-h-[42px] px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    {t.drivingLicenseNumber}
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={profileForm.licenseNumber}
+                    onChange={(e) =>
+                      setProfileForm({
+                        ...profileForm,
+                        licenseNumber: e.target.value,
+                      })
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div className="pt-2 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileEditing(false);
+                      setProfileError(null);
+                    }}
+                    className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
+                  >
+                    {t.cancelBtn}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={profileSaving}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>{profileSaving ? '...' : t.saveProfileBtn}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Admin Driver Profile Notifications Modal */}
+      {adminToken && adminNotificationsOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl max-h-[88vh] flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <Bell className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {t.notificationsTitle}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {adminNotifications.length}{' '}
+                    {lang === 'kn' ? 'ಸೂಚನೆಗಳು' : 'total notifications'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {adminNotifications.some((n) => !n.read) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleMarkNotificationRead()}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+                  >
+                    {t.markAllReadBtn}
+                  </button>
+                )}
+                {adminNotifications.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearAllNotifications()}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900/70 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-semibold cursor-pointer"
+                  >
+                    {t.clearAllBtn}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setAdminNotificationsOpen(false)}
+                  aria-label={t.close}
+                  className="min-w-[38px] min-h-[38px] rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {adminNotifications.length === 0 ? (
+              <div className="py-12 text-center">
+                <Bell className="w-9 h-9 text-slate-300 dark:text-slate-700 mx-auto mb-3" />
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {t.noNotificationsText}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3 overflow-y-auto pr-1 flex-1">
+                {adminNotifications.map((notif) => (
+                  <div
+                    key={notif.id}
+                    className={`rounded-xl border p-4 transition-colors ${
+                      notif.read
+                        ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
+                        : 'border-blue-300 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3 mb-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        {notif.driverPhoto &&
+                        isSafeDataImageUrl(notif.driverPhoto) ? (
+                          <img
+                            src={notif.driverPhoto}
+                            alt={notif.driverName}
+                            className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
+                            <User className="w-5 h-5" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900 dark:text-white">
+                              {notif.driverName}
+                            </span>
+                            <span className="text-xs font-mono font-semibold text-blue-700 dark:text-blue-400">
+                              {notif.driverId} · Bus {notif.busNo}
+                            </span>
+                            {!notif.read && (
+                              <span className="w-2 h-2 rounded-full bg-blue-600 inline-block" />
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            {new Date(notif.createdAt).toLocaleString()}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!notif.read && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleMarkNotificationRead(notif.id)
+                            }
+                            className="min-h-[32px] px-2.5 py-1 rounded-md text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 cursor-pointer"
+                          >
+                            Read
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteNotification(notif.id)}
+                          aria-label="Delete notification"
+                          className="min-w-[32px] min-h-[32px] rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        {t.updatedFieldsLabel}
+                      </p>
+                      {notif.changes.map((ch, idx) => (
+                        <div
+                          key={`${notif.id}-${ch.field}-${idx}`}
+                          className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1.5 first:pt-0 border-t first:border-t-0 border-slate-100 dark:border-slate-800"
+                        >
+                          <span className="font-semibold text-slate-700 dark:text-slate-300">
+                            {ch.label}
+                          </span>
+                          <div className="flex items-center gap-1.5 font-mono">
+                            <span className="line-through text-slate-400">
+                              {ch.oldValue}
+                            </span>
+                            <span className="text-slate-400">→</span>
+                            <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                              {ch.newValue}
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

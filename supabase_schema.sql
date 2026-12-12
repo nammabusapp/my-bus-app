@@ -41,17 +41,21 @@ create table if not exists public.drivers (
   driver_id text primary key,
   name text not null,
   bus_no text not null,
+  phone text not null default '',
   pin text not null,
   license_number text not null default '',
   license_image text not null default '',
+  driver_photo text not null default '',
   status text not null default 'approved',
   reviewed_at timestamptz,
   created_at timestamptz not null default now()
 );
 
 -- Upgrade existing drivers table safely if created earlier
+alter table public.drivers add column if not exists phone text not null default '';
 alter table public.drivers add column if not exists license_number text not null default '';
 alter table public.drivers add column if not exists license_image text not null default '';
+alter table public.drivers add column if not exists driver_photo text not null default '';
 alter table public.drivers add column if not exists status text not null default 'approved';
 alter table public.drivers add column if not exists reviewed_at timestamptz;
 
@@ -113,3 +117,6 @@ begin
     alter publication supabase_realtime add table public.bus_timings;
   end if;
 end $$;
+
+-- Reload PostgREST schema cache so new columns are recognized immediately
+notify pgrst, 'reload schema';

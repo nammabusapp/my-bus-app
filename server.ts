@@ -103,9 +103,36 @@ interface DriverAccount {
   pin: string;
   licenseNumber: string;
   licenseImage: string;
+  driverPhoto: string;
   status: DriverRegistrationStatus;
   createdAt: number;
   reviewedAt?: number | null;
+}
+
+type ProfileChangeField =
+  | 'name'
+  | 'busNo'
+  | 'phone'
+  | 'licenseNumber'
+  | 'driverPhoto';
+
+interface ProfileChangeItem {
+  field: ProfileChangeField;
+  label: string;
+  oldValue: string;
+  newValue: string;
+}
+
+interface AdminNotification {
+  id: string;
+  type: 'driver_profile_updated';
+  driverId: string;
+  driverName: string;
+  busNo: string;
+  driverPhoto?: string;
+  changes: ProfileChangeItem[];
+  createdAt: number;
+  read: boolean;
 }
 
 interface CompletedTour {
@@ -149,6 +176,7 @@ interface StoreData {
   completedTours: CompletedTour[];
   driverMetrics: DriverDailyMetricsRecord[];
   pendingStopNotices: Record<string, PendingStopNotice>;
+  adminNotifications: AdminNotification[];
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -309,6 +337,7 @@ function normalizeDriverAccount(d: Partial<DriverAccount>): DriverAccount {
     pin: String(d.pin || ''),
     licenseNumber: String(d.licenseNumber || '').trim(),
     licenseImage: typeof d.licenseImage === 'string' ? d.licenseImage : '',
+    driverPhoto: typeof d.driverPhoto === 'string' ? d.driverPhoto : '',
     status: normalizeDriverStatus(d.status),
     createdAt: typeof d.createdAt === 'number' ? d.createdAt : Date.now(),
     reviewedAt: typeof d.reviewedAt === 'number' ? d.reviewedAt : null,
@@ -323,6 +352,7 @@ function toPublicDriver(d: DriverAccount) {
     phone: d.phone || '',
     licenseNumber: d.licenseNumber,
     licenseImage: d.licenseImage,
+    driverPhoto: d.driverPhoto || '',
     status: d.status,
     createdAt: d.createdAt,
     reviewedAt: d.reviewedAt ?? null,
@@ -405,6 +435,7 @@ function loadStore(): StoreData {
         completedTours: [],
         driverMetrics: [],
         pendingStopNotices: {},
+        adminNotifications: [],
       };
       fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
       return initial;
@@ -430,6 +461,9 @@ function loadStore(): StoreData {
       !Array.isArray(parsed.pendingStopNotices)
         ? parsed.pendingStopNotices
         : {};
+    const adminNotifications = Array.isArray(parsed.adminNotifications)
+      ? parsed.adminNotifications
+      : [];
     return {
       timings,
       drivers,
@@ -437,6 +471,7 @@ function loadStore(): StoreData {
       completedTours,
       driverMetrics,
       pendingStopNotices,
+      adminNotifications,
     };
   } catch {
     return {
@@ -446,6 +481,7 @@ function loadStore(): StoreData {
       completedTours: [],
       driverMetrics: [],
       pendingStopNotices: {},
+      adminNotifications: [],
     };
   }
 }
@@ -538,10 +574,32 @@ async function syncTimingToSupabase(timing: BusTiming) {
   }
 }
 
+const unsupportedSupabaseColumns: Record<string, Set<string>> = {
+  drivers: new Set<string>(),
+  live_buses: new Set<string>(),
+  bus_timings: new Set<string>(),
+};
+
+function extractMissingSupabaseColumn(message: string): string | null {
+  const patterns = [
+    /Could not find the '([^']+)' column/i,
+    /column "([^"]+)" of relation/i,
+    /column '([^']+)'/i,
+  ];
+  for (const re of patterns) {
+    const match = message.match(re);
+    if (match && match[1]) {
+      return match[1];
+    }
+  }
+  return null;
+}
+
 async function syncDriverToSupabase(driver: DriverAccount) {
   if (!supabase || !isSupabaseActiveNow()) return;
   try {
-    const { error } = await supabase.from('drivers').upsert({
+    const unsupported = unsupportedSupabaseColumns.drivers;
+    const payload: Record<string, unknown> = {
       driver_id: driver.driverId,
       name: driver.name,
       bus_no: driver.busNo,
@@ -549,16 +607,32 @@ async function syncDriverToSupabase(driver: DriverAccount) {
       pin: driver.pin,
       license_number: driver.licenseNumber,
       license_image: driver.licenseImage,
+      driver_photo: driver.driverPhoto || '',
       status: driver.status,
       reviewed_at: driver.reviewedAt
         ? new Date(driver.reviewedAt).toISOString()
         : null,
       created_at: new Date(driver.createdAt).toISOString(),
-    });
-    if (error) {
+    };
+
+    for (const col of unsupported) {
+      delete payload[col];
+    }
+
+    const coreCols = new Set(['driver_id', 'name', 'bus_no', 'pin']);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const { error } = await supabase.from('drivers').upsert(payload);
+      if (!error) return;
       if (markSupabaseUnavailableIfNetworkError(error)) return;
-      console.warn('Supabase drivers upsert error:', error.message);
-      if (error.message.includes('column')) {
+
+      const missingCol = extractMissingSupabaseColumn(error.message || '');
+      if (missingCol && missingCol in payload && !coreCols.has(missingCol)) {
+        unsupported.add(missingCol);
+        delete payload[missingCol];
+        continue;
+      }
+
+      if (error.message.toLowerCase().includes('column')) {
         const { error: fallbackError } = await supabase.from('drivers').upsert({
           driver_id: driver.driverId,
           name: driver.name,
@@ -572,16 +646,18 @@ async function syncDriverToSupabase(driver: DriverAccount) {
             : null,
           created_at: new Date(driver.createdAt).toISOString(),
         });
-        if (
-          fallbackError &&
-          !markSupabaseUnavailableIfNetworkError(fallbackError)
-        ) {
+        if (!fallbackError) return;
+        if (!markSupabaseUnavailableIfNetworkError(fallbackError)) {
           console.warn(
             'Supabase legacy drivers upsert error:',
             fallbackError.message
           );
         }
+        return;
       }
+
+      console.warn('Supabase drivers upsert error:', error.message);
+      return;
     }
   } catch (err) {
     markSupabaseUnavailableIfNetworkError(err);
@@ -768,6 +844,7 @@ async function bootstrap() {
                 pin: d.pin,
                 licenseNumber: d.license_number ?? existingLocal?.licenseNumber ?? '',
                 licenseImage: d.license_image ?? existingLocal?.licenseImage ?? '',
+                driverPhoto: d.driver_photo ?? existingLocal?.driverPhoto ?? '',
                 status: resolvedStatus,
                 createdAt: d.created_at
                   ? new Date(String(d.created_at)).getTime()
@@ -833,7 +910,7 @@ async function bootstrap() {
   }
 
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '4mb' }));
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
@@ -860,6 +937,7 @@ async function bootstrap() {
     sessionId: string;
     driverId?: string;
     authenticatedDriverId?: string;
+    authenticatedAdmin?: boolean;
   }
 
   const clients = new Set<ClientMeta>();
@@ -893,6 +971,7 @@ async function bootstrap() {
         pin: data.pin,
         licenseNumber: data.license_number ?? localMatch?.licenseNumber ?? '',
         licenseImage: data.license_image ?? localMatch?.licenseImage ?? '',
+        driverPhoto: data.driver_photo ?? localMatch?.driverPhoto ?? '',
         status:
           data.status !== undefined && data.status !== null
             ? normalizeDriverStatus(data.status)
@@ -1339,7 +1418,27 @@ async function bootstrap() {
     lastBroadcastStoppedKey = key;
     const payload = JSON.stringify({ type: 'admin:stopped_alerts', alerts });
     for (const c of clients) {
-      if (c.ws.readyState === WebSocket.OPEN && c.role === 'admin') {
+      if (
+        c.ws.readyState === WebSocket.OPEN &&
+        c.role === 'admin' &&
+        c.authenticatedAdmin
+      ) {
+        c.ws.send(payload);
+      }
+    }
+  }
+
+  function broadcastAdminNotifications() {
+    const payload = JSON.stringify({
+      type: 'admin:notifications',
+      notifications: store.adminNotifications,
+    });
+    for (const c of clients) {
+      if (
+        c.ws.readyState === WebSocket.OPEN &&
+        c.role === 'admin' &&
+        c.authenticatedAdmin
+      ) {
         c.ws.send(payload);
       }
     }
@@ -1964,6 +2063,13 @@ async function bootstrap() {
       isApprovedDriver(decodedDriverToken.driverId)
         ? decodedDriverToken.driverId.trim().toUpperCase()
         : undefined;
+    const decodedAdminToken =
+      role === 'admin' && wsTokenParam
+        ? verifyToken<{ role?: string; email?: string }>(wsTokenParam)
+        : null;
+    const authenticatedAdmin = Boolean(
+      decodedAdminToken && decodedAdminToken.role === 'admin'
+    );
 
     const meta: ClientMeta = {
       ws,
@@ -1971,6 +2077,7 @@ async function bootstrap() {
       sessionId,
       driverId,
       authenticatedDriverId,
+      authenticatedAdmin,
     };
     clients.add(meta);
 
@@ -1993,7 +2100,14 @@ async function bootstrap() {
         timings: store.timings,
         liveBuses: Array.from(liveBuses.values()),
         stats: getStats(),
-        stoppedAlerts: role === 'admin' ? getActiveStoppedAlerts() : undefined,
+        stoppedAlerts:
+          role === 'admin' && authenticatedAdmin
+            ? getActiveStoppedAlerts()
+            : undefined,
+        adminNotifications:
+          role === 'admin' && authenticatedAdmin
+            ? store.adminNotifications
+            : undefined,
         adminStopNotice,
       })
     );
@@ -2324,6 +2438,7 @@ async function bootstrap() {
         busNo: found.busNo,
         phone: found.phone || '',
         licenseNumber: found.licenseNumber,
+        driverPhoto: found.driverPhoto || '',
         status: found.status,
       },
       activeLiveBus,
@@ -2333,8 +2448,16 @@ async function bootstrap() {
   });
 
   app.post('/api/driver/register', (req, res) => {
-    const { driverId, name, busNo, phone, pin, licenseNumber, licenseImage } =
-      req.body || {};
+    const {
+      driverId,
+      name,
+      busNo,
+      phone,
+      pin,
+      licenseNumber,
+      licenseImage,
+      driverPhoto,
+    } = req.body || {};
     const idNorm = String(driverId || '').trim().toUpperCase();
     const nameNorm = String(name || '').trim();
     const busNorm = String(busNo || '').trim().toUpperCase();
@@ -2343,6 +2466,7 @@ async function bootstrap() {
     const pinNorm = String(pin || '').trim();
     const licenseNorm = String(licenseNumber || '').trim().toUpperCase();
     const sanitizedImg = sanitizeLicenseImage(licenseImage);
+    const sanitizedPhoto = sanitizeLicenseImage(driverPhoto);
 
     if (
       !idNorm ||
@@ -2366,6 +2490,13 @@ async function bootstrap() {
       });
       return;
     }
+    if (sanitizedPhoto === null) {
+      res.status(400).json({
+        error:
+          'Driver photo must be a valid PNG, JPG, or WebP image under 1.5 MB.',
+      });
+      return;
+    }
     if (store.drivers.some((d) => d.driverId.toUpperCase() === idNorm)) {
       res.status(409).json({ error: 'That Driver ID is already registered.' });
       return;
@@ -2379,6 +2510,7 @@ async function bootstrap() {
       pin: hashPin(pinNorm),
       licenseNumber: licenseNorm,
       licenseImage: sanitizedImg,
+      driverPhoto: sanitizedPhoto,
       status: 'pending',
       createdAt: Date.now(),
       reviewedAt: null,
@@ -2418,6 +2550,172 @@ async function bootstrap() {
     }
     return tokenDriverId;
   }
+
+  app.put('/api/driver/profile', async (req, res) => {
+    const authedDriverId = requireApprovedDriver(req, res);
+    if (!authedDriverId) return;
+
+    const latestDriver = await refreshDriverFromDatabase(authedDriverId);
+    if (!latestDriver || latestDriver.status !== 'approved') {
+      res.status(403).json({
+        error: 'Only approved drivers can update their profile.',
+      });
+      return;
+    }
+
+    const idx = store.drivers.findIndex(
+      (d) => d.driverId.toUpperCase() === authedDriverId
+    );
+    if (idx === -1) {
+      res.status(404).json({ error: 'Driver profile not found.' });
+      return;
+    }
+    const existing = store.drivers[idx];
+
+    const body = req.body || {};
+    const nextName = String(body.name ?? existing.name).trim();
+    const nextBusNo = String(body.busNo ?? existing.busNo).trim().toUpperCase();
+    const nextPhone = String(body.phone ?? existing.phone).trim();
+    const phoneDigits = nextPhone.replace(/\D/g, '');
+    const nextLicenseNumber = String(
+      body.licenseNumber ?? existing.licenseNumber
+    )
+      .trim()
+      .toUpperCase();
+
+    if (
+      !nextName ||
+      !nextBusNo ||
+      phoneDigits.length < 10 ||
+      phoneDigits.length > 15 ||
+      nextLicenseNumber.length < 4
+    ) {
+      res.status(400).json({
+        error:
+          'Driver Name, Assigned Bus No., valid 10-digit Mobile Number, and Driving Licence No. are required.',
+      });
+      return;
+    }
+
+    let nextDriverPhoto = existing.driverPhoto || '';
+    if (body.driverPhoto !== undefined) {
+      const sanitizedPhoto = sanitizeLicenseImage(body.driverPhoto);
+      if (sanitizedPhoto === null) {
+        res.status(400).json({
+          error:
+            'Driver photo must be a valid PNG, JPG, or WebP image under 1.5 MB.',
+        });
+        return;
+      }
+      nextDriverPhoto = sanitizedPhoto;
+    }
+
+    const changes: ProfileChangeItem[] = [];
+    if (nextName !== existing.name) {
+      changes.push({
+        field: 'name',
+        label: 'Driver Name',
+        oldValue: existing.name || '—',
+        newValue: nextName,
+      });
+    }
+    if (nextBusNo !== existing.busNo) {
+      changes.push({
+        field: 'busNo',
+        label: 'Assigned Bus No.',
+        oldValue: existing.busNo || '—',
+        newValue: nextBusNo,
+      });
+    }
+    if (nextPhone !== (existing.phone || '')) {
+      changes.push({
+        field: 'phone',
+        label: 'Mobile Number',
+        oldValue: existing.phone || '—',
+        newValue: nextPhone,
+      });
+    }
+    if (nextLicenseNumber !== (existing.licenseNumber || '')) {
+      changes.push({
+        field: 'licenseNumber',
+        label: 'Driving Licence Number',
+        oldValue: existing.licenseNumber || '—',
+        newValue: nextLicenseNumber,
+      });
+    }
+    if (nextDriverPhoto !== (existing.driverPhoto || '')) {
+      changes.push({
+        field: 'driverPhoto',
+        label: 'Driver Photo',
+        oldValue: existing.driverPhoto ? 'Previous photo' : 'No photo',
+        newValue: nextDriverPhoto ? 'Updated photo' : 'Removed photo',
+      });
+    }
+
+    const updatedDriver: DriverAccount = {
+      ...existing,
+      name: nextName,
+      busNo: nextBusNo,
+      phone: nextPhone,
+      licenseNumber: nextLicenseNumber,
+      driverPhoto: nextDriverPhoto,
+    };
+    store.drivers[idx] = updatedDriver;
+
+    if (changes.length > 0) {
+      const notification: AdminNotification = {
+        id: `notif-${crypto.randomBytes(5).toString('hex')}`,
+        type: 'driver_profile_updated',
+        driverId: updatedDriver.driverId,
+        driverName: updatedDriver.name,
+        busNo: updatedDriver.busNo,
+        driverPhoto: updatedDriver.driverPhoto || '',
+        changes,
+        createdAt: Date.now(),
+        read: false,
+      };
+      store.adminNotifications.unshift(notification);
+      if (store.adminNotifications.length > 200) {
+        store.adminNotifications = store.adminNotifications.slice(0, 200);
+      }
+
+      const activeBus = liveBuses.get(updatedDriver.driverId);
+      if (activeBus) {
+        const updatedLive: LiveBus = {
+          ...activeBus,
+          driverName: updatedDriver.name,
+          busNo: updatedDriver.busNo,
+          driverPhone: updatedDriver.phone,
+          updatedAt: Date.now(),
+        };
+        liveBuses.set(updatedDriver.driverId, updatedLive);
+        void syncLiveBusToSupabase(updatedLive);
+        broadcast({ type: 'bus:update', bus: updatedLive });
+        broadcastStoppedAlertsToAdmins(true);
+      }
+    }
+
+    saveStore(store);
+    void syncDriverToSupabase(updatedDriver);
+    broadcast({ type: 'drivers:updated' });
+    if (changes.length > 0) {
+      broadcastAdminNotifications();
+    }
+
+    res.json({
+      ok: true,
+      changesCount: changes.length,
+      driver: {
+        driverId: updatedDriver.driverId,
+        name: updatedDriver.name,
+        busNo: updatedDriver.busNo,
+        phone: updatedDriver.phone || '',
+        licenseNumber: updatedDriver.licenseNumber,
+        driverPhoto: updatedDriver.driverPhoto || '',
+        status: updatedDriver.status,
+      },
+    });
+  });
 
   app.post('/api/driver/location', async (req, res) => {
     const authedDriverId = requireApprovedDriver(req, res);
@@ -2659,6 +2957,48 @@ async function bootstrap() {
     res.json({ alerts: getActiveStoppedAlerts() });
   });
 
+  app.get('/api/admin/notifications', requireAdmin, (_req, res) => {
+    res.json({ notifications: store.adminNotifications });
+  });
+
+  app.post('/api/admin/notifications/read', requireAdmin, (req, res) => {
+    const targetId =
+      typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    let changed = false;
+    store.adminNotifications = store.adminNotifications.map((n) => {
+      if (!targetId || n.id === targetId) {
+        if (!n.read) changed = true;
+        return { ...n, read: true };
+      }
+      return n;
+    });
+    if (changed) {
+      saveStore(store);
+      broadcastAdminNotifications();
+    }
+    res.json({ ok: true, notifications: store.adminNotifications });
+  });
+
+  app.delete('/api/admin/notifications/:id', requireAdmin, (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const before = store.adminNotifications.length;
+    store.adminNotifications = store.adminNotifications.filter(
+      (n) => n.id !== id
+    );
+    if (store.adminNotifications.length !== before) {
+      saveStore(store);
+      broadcastAdminNotifications();
+    }
+    res.json({ ok: true, notifications: store.adminNotifications });
+  });
+
+  app.delete('/api/admin/notifications', requireAdmin, (_req, res) => {
+    store.adminNotifications = [];
+    saveStore(store);
+    broadcastAdminNotifications();
+    res.json({ ok: true, notifications: [] });
+  });
+
   app.get('/api/admin/drivers', requireAdmin, (_req, res) => {
     const sorted = [...store.drivers]
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -2708,9 +3048,13 @@ async function bootstrap() {
     store.driverMetrics = store.driverMetrics.filter(
       (m) => m.driverId.toUpperCase() !== idNorm
     );
+    store.adminNotifications = store.adminNotifications.filter(
+      (n) => n.driverId.toUpperCase() !== idNorm
+    );
     delete store.pendingStopNotices[idNorm];
     adminStoppedLocks.delete(idNorm);
     saveStore(store);
+    broadcastAdminNotifications();
 
     removeLiveBus(removedDriver.driverId, true, false);
 

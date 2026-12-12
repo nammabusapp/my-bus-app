@@ -171,6 +171,7 @@ export interface DriverProfile {
   busNo: string;
   phone?: string;
   licenseNumber?: string;
+  driverPhoto?: string;
   status?: DriverRegistrationStatus;
 }
 
@@ -181,9 +182,36 @@ export interface DriverRecord {
   phone?: string;
   licenseNumber: string;
   licenseImage: string;
+  driverPhoto?: string;
   status: DriverRegistrationStatus;
   createdAt: number;
   reviewedAt?: number | null;
+}
+
+export type ProfileChangeField =
+  | 'name'
+  | 'busNo'
+  | 'phone'
+  | 'licenseNumber'
+  | 'driverPhoto';
+
+export interface ProfileChangeItem {
+  field: ProfileChangeField;
+  label: string;
+  oldValue: string;
+  newValue: string;
+}
+
+export interface AdminNotification {
+  id: string;
+  type: 'driver_profile_updated';
+  driverId: string;
+  driverName: string;
+  busNo: string;
+  driverPhoto?: string;
+  changes: ProfileChangeItem[];
+  createdAt: number;
+  read: boolean;
 }
 
 export interface CompletedTour {
