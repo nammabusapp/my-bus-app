@@ -16,6 +16,7 @@ import {
 
 interface LiveTransitMapProps {
   userLocation?: UserLocation | null;
+  destinationLocation?: { lat: number; lng: number; label: string } | null;
   liveBuses: LiveBus[];
   selectedBusId?: string | null;
   roadRoute?: RoadRouteInfo | null;
@@ -60,6 +61,20 @@ function createUserIcon(): L.DivIcon {
       <div style="position:relative;width:34px;height:34px;display:flex;align-items:center;justify-content:center;">
         <span style="position:absolute;width:30px;height:30px;border-radius:9999px;background:rgba(37,99,235,0.26);border:1.5px solid rgba(59,130,246,0.55);"></span>
         <span style="position:relative;width:14px;height:14px;border-radius:9999px;background:#2563eb;border:2.5px solid #ffffff;box-shadow:0 2px 8px rgba(15,23,42,0.4);"></span>
+      </div>
+    `,
+  });
+}
+
+function createDestinationIcon(): L.DivIcon {
+  return L.divIcon({
+    className: 'mybus-div-icon',
+    iconSize: [32, 32],
+    iconAnchor: [16, 16],
+    html: `
+      <div style="position:relative;width:32px;height:32px;display:flex;align-items:center;justify-content:center;">
+        <span style="position:absolute;width:30px;height:30px;border-radius:9999px;background:rgba(220,38,38,0.22);border:1.5px solid rgba(220,38,38,0.55);"></span>
+        <span style="position:relative;width:22px;height:22px;border-radius:9999px;background:#dc2626;color:#ffffff;font-family:'JetBrains Mono',monospace;font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;border:2px solid #ffffff;box-shadow:0 2px 8px rgba(15,23,42,0.4);">E</span>
       </div>
     `,
   });
@@ -138,6 +153,7 @@ function headingDelta(a: number | null, b: number | null): number {
 
 export function LiveTransitMap({
   userLocation,
+  destinationLocation,
   liveBuses,
   selectedBusId,
   roadRoute,
@@ -156,6 +172,7 @@ export function LiveTransitMap({
   const rafIdRef = useRef<number | null>(null);
   const stopMarkersRef = useRef<L.Marker[]>([]);
   const userMarkerRef = useRef<L.Marker | null>(null);
+  const destMarkerRef = useRef<L.Marker | null>(null);
   const userVectorCasingRef = useRef<L.Polyline | null>(null);
   const userVectorRef = useRef<L.Polyline | null>(null);
   const routeBadgeMarkerRef = useRef<L.Marker | null>(null);
@@ -297,6 +314,7 @@ export function LiveTransitMap({
       busAnimRef.current.clear();
       stopMarkersRef.current = [];
       userMarkerRef.current = null;
+      destMarkerRef.current = null;
       userVectorCasingRef.current = null;
       userVectorRef.current = null;
       routeBadgeMarkerRef.current = null;
@@ -334,6 +352,34 @@ export function LiveTransitMap({
       userMarkerRef.current.setLatLng(pos);
     }
   }, [userLocation, liveBuses.length]);
+
+  // Sync destination (end point) marker
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    if (!destinationLocation) {
+      if (destMarkerRef.current) {
+        destMarkerRef.current.remove();
+        destMarkerRef.current = null;
+      }
+      return;
+    }
+
+    const pos: [number, number] = [
+      destinationLocation.lat,
+      destinationLocation.lng,
+    ];
+    const popupHtml = `<div style="font-size:12px;font-weight:600;color:#0f172a;">End Point</div><div style="font-size:11px;color:#475569;">${destinationLocation.label}</div>`;
+    if (!destMarkerRef.current) {
+      destMarkerRef.current = L.marker(pos, { icon: createDestinationIcon() })
+        .addTo(map)
+        .bindPopup(popupHtml);
+    } else {
+      destMarkerRef.current.setLatLng(pos);
+      destMarkerRef.current.setPopupContent(popupHtml);
+    }
+  }, [destinationLocation]);
 
   // Sync route polyline & stop markers (Driver preview or Selected Bus route)
   useEffect(() => {
@@ -543,9 +589,10 @@ export function LiveTransitMap({
     }
 
     const selectedBus = liveBuses.find((b) => b.driverId === selectedBusId);
+    const routeTarget = userLocation ?? destinationLocation ?? null;
     if (
       selectedBus &&
-      userLocation &&
+      routeTarget &&
       roadRoute &&
       roadRoute.coordinates.length >= 2
     ) {
@@ -588,9 +635,9 @@ export function LiveTransitMap({
         }),
       }).addTo(map);
 
-      const roadKey = `${selectedBus.driverId}:${userLocation.lat.toFixed(
+      const roadKey = `${selectedBus.driverId}:${routeTarget.lat.toFixed(
         4
-      )},${userLocation.lng.toFixed(4)}`;
+      )},${routeTarget.lng.toFixed(4)}`;
       if (lastFittedRoadKeyRef.current !== roadKey) {
         map.fitBounds(L.latLngBounds(roadRoute.coordinates), {
           padding: [56, 56],
@@ -602,9 +649,14 @@ export function LiveTransitMap({
       lastFittedRoadKeyRef.current = null;
     }
 
-    if (!hasAutoFittedRef.current && (liveBuses.length > 0 || userLocation)) {
+    if (
+      !hasAutoFittedRef.current &&
+      (liveBuses.length > 0 || userLocation || destinationLocation)
+    ) {
       const points: [number, number][] = liveBuses.map((b) => [b.lat, b.lng]);
       if (userLocation) points.push([userLocation.lat, userLocation.lng]);
+      if (destinationLocation)
+        points.push([destinationLocation.lat, destinationLocation.lng]);
       if (points.length === 1) {
         map.setView(points[0], 14);
       } else if (points.length > 1) {
@@ -612,7 +664,14 @@ export function LiveTransitMap({
       }
       hasAutoFittedRef.current = true;
     }
-  }, [liveBuses, selectedBusId, userLocation, roadRoute, theme]);
+  }, [
+    liveBuses,
+    selectedBusId,
+    userLocation,
+    destinationLocation,
+    roadRoute,
+    theme,
+  ]);
 
   useEffect(() => {
     const map = mapRef.current;

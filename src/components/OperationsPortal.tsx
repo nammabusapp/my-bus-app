@@ -42,12 +42,15 @@ import {
   DriverRecord,
   LiveBus,
   OpsMode,
+  RoadRouteInfo,
   StoppedBusAlert,
   ThemeMode,
 } from '../types';
 import {
   calculateBearing,
+  fetchRoadRouteInfo,
   fetchRoadRoutePolyline,
+  formatEtaText,
   geocodePlace,
   haversineDistanceKm,
 } from '../utils/geo';
@@ -58,6 +61,10 @@ import { PerformanceOverview } from './PerformanceOverview';
 import { PWAInstallButton } from './PWAInstallButton';
 import { ThemeToggle } from './ThemeToggle';
 import heroBusImage from '../assets/images/hero_modern_bus_1795111364827.jpg';
+
+function toTelHref(phone: string): string {
+  return `tel:${phone.replace(/[^\d+]/g, '')}`;
+}
 
 function isSafeDataImageUrl(value: string): boolean {
   return /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i.test(
@@ -284,6 +291,7 @@ export function OperationsPortal({
   const [isSharing, setIsSharing] = useState(false);
   const [gpsWatching, setGpsWatching] = useState(false);
   const [sharingBanner, setSharingBanner] = useState<string | null>(null);
+  const [adminStopNotice, setAdminStopNotice] = useState<string | null>(null);
 
   // --- ADMIN STATE ---
   const [adminToken, setAdminToken] = useState<string | null>(() =>
@@ -300,6 +308,21 @@ export function OperationsPortal({
   const [selectedLiveBusId, setSelectedLiveBusId] = useState<string | null>(
     null
   );
+  const [trackedAdminBusId, setTrackedAdminBusId] = useState<string | null>(
+    null
+  );
+  const [adminEndPointLoc, setAdminEndPointLoc] = useState<{
+    lat: number;
+    lng: number;
+    label: string;
+  } | null>(null);
+  const [adminRoadRoute, setAdminRoadRoute] = useState<RoadRouteInfo | null>(
+    null
+  );
+  const [adminRouteLoading, setAdminRouteLoading] = useState(false);
+  const [adminFallbackPolyline, setAdminFallbackPolyline] = useState<
+    [number, number][] | undefined
+  >(undefined);
   const [adminActionMsg, setAdminActionMsg] = useState<string | null>(null);
   const [driversList, setDriversList] = useState<DriverRecord[]>([]);
   const [driversLoading, setDriversLoading] = useState(false);
@@ -341,6 +364,16 @@ export function OperationsPortal({
   const routePolylineKeyRef = useRef<string>('');
   const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
   const justStoppedUntilRef = useRef<number>(0);
+  const explicitStartPendingRef = useRef<boolean>(false);
+  const isSharingRef = useRef<boolean>(isSharing);
+  isSharingRef.current = isSharing;
+  const lastAdminRoadRef = useRef<{
+    driverId: string;
+    busLat: number;
+    busLng: number;
+    endLat: number;
+    endLng: number;
+  } | null>(null);
   const hydratedDriverKeyRef = useRef<string | null>(null);
   const livePayloadRef = useRef({
     startPoint,
@@ -375,11 +408,28 @@ export function OperationsPortal({
 
   const handleForceStopped = useCallback(
     (reason: string) => {
+      explicitStartPendingRef.current = false;
+      justStoppedUntilRef.current = Date.now() + 6000;
       stopGpsWatch();
       setIsSharing(false);
       setSharingBanner(reason);
+      setAdminStopNotice(reason);
+      if (
+        typeof window !== 'undefined' &&
+        'Notification' in window &&
+        Notification.permission === 'granted'
+      ) {
+        try {
+          new Notification(t.stoppedByAdminTitle, {
+            body: reason,
+            tag: 'mybus-admin-stop',
+          });
+        } catch {
+          // Ignore notification creation failure
+        }
+      }
     },
-    [stopGpsWatch]
+    [stopGpsWatch, t.stoppedByAdminTitle]
   );
 
   const clearDriverLocalStorage = useCallback((targetDriverId?: string) => {
@@ -440,6 +490,10 @@ export function OperationsPortal({
     setAppliedTimingSearch('');
     setSelectedStoppedAlert(null);
     setDismissedStoppedKeys({});
+    setTrackedAdminBusId(null);
+    setAdminEndPointLoc(null);
+    setAdminRoadRoute(null);
+    setAdminFallbackPolyline(undefined);
     setAdminSubView('dashboard');
   }, []);
 
@@ -557,6 +611,9 @@ export function OperationsPortal({
 
   const handleIncomingGpsPosition = useCallback(
     (pos: GeolocationPosition, activeDriver: DriverProfile) => {
+      if (!isSharingRef.current && !explicitStartPendingRef.current) {
+        return;
+      }
       const now = Date.now();
       const accuracy =
         typeof pos.coords.accuracy === 'number' &&
@@ -653,6 +710,8 @@ export function OperationsPortal({
         livePayloadRef.current.startPoint.trim() &&
         livePayloadRef.current.endPoint.trim()
       ) {
+        const shouldExplicitStart = explicitStartPendingRef.current;
+        explicitStartPendingRef.current = false;
         void sendDriverLocation({
           driverId: activeDriver.driverId,
           driverName: activeDriver.name,
@@ -675,6 +734,7 @@ export function OperationsPortal({
             routePolylineRef.current.length >= 2
               ? routePolylineRef.current
               : undefined,
+          explicitStart: shouldExplicitStart ? true : undefined,
         });
       }
     },
@@ -777,34 +837,19 @@ export function OperationsPortal({
       return;
     }
 
-    const matchingTiming = timings.find(
-      (item) =>
-        item.busNo.trim().toUpperCase() === driver.busNo.trim().toUpperCase()
-    );
-    if (matchingTiming) {
-      setStartPoint(matchingTiming.startPoint);
-      setEndPoint(matchingTiming.endPoint);
-      setRouteStops(matchingTiming.stops);
-      setDriverDepartureTime(matchingTiming.departureTime);
-      setDriverReachingTime(matchingTiming.arrivalTime);
-      hydratedDriverKeyRef.current = driver.driverId;
-    }
-    try {
-      const savedRaw = localStorage.getItem(
-        `mybus_driver_schedule_${driver.driverId}`
-      );
-      if (savedRaw) {
-        const parsed = JSON.parse(savedRaw) as {
-          departureTime?: string;
-          reachingTime?: string;
-        };
-        if (parsed.departureTime) setDriverDepartureTime(parsed.departureTime);
-        if (parsed.reachingTime) setDriverReachingTime(parsed.reachingTime);
-      }
-    } catch {
-      // Ignore storage error
-    }
-  }, [driver, timings, liveBuses, isSharing, hydrateFromLiveBus]);
+    hydratedDriverKeyRef.current = driver.driverId;
+    setStartPoint('');
+    setEndPoint('');
+    setRouteStops([]);
+    setDriverDepartureTime('');
+    setDriverReachingTime('');
+    setBusStatus('Normal');
+    setStatusNote('');
+    setScheduleFeedback(null);
+    setStatusFeedback(null);
+    setTourLoadedBanner(null);
+    setShowCompletedTours(false);
+  }, [driver, liveBuses, isSharing, hydrateFromLiveBus]);
 
   useEffect(() => {
     return () => {
@@ -925,6 +970,7 @@ export function OperationsPortal({
           data.message ||
             'Registration submitted! You can log in after Admin approves your driving licence.'
         );
+        setDriverIdInput('');
         setNameInput('');
         setBusNoInput('');
         setPhoneInput('');
@@ -954,8 +1000,16 @@ export function OperationsPortal({
       } catch {
         // Ignore storage error
       }
+      setDriverIdInput('');
+      setPinInput('');
       if (Array.isArray(data.completedTours)) {
         setCompletedTours(data.completedTours);
+      }
+      if (typeof data.adminStopNotice === 'string' && data.adminStopNotice.trim()) {
+        setAdminStopNotice(data.adminStopNotice);
+        setSharingBanner(data.adminStopNotice);
+      } else {
+        setAdminStopNotice(null);
       }
       setDriverToken(data.token);
       setDriver(loggedDriver);
@@ -970,6 +1024,18 @@ export function OperationsPortal({
       if (serverActiveBus) {
         hydrateFromLiveBus(serverActiveBus, loggedDriver);
       } else {
+        hydratedDriverKeyRef.current = loggedDriver.driverId;
+        setStartPoint('');
+        setEndPoint('');
+        setRouteStops([]);
+        setDriverDepartureTime('');
+        setDriverReachingTime('');
+        setBusStatus('Normal');
+        setStatusNote('');
+        setScheduleFeedback(null);
+        setStatusFeedback(null);
+        setTourLoadedBanner(null);
+        setShowCompletedTours(false);
         setDriverStep('permission');
       }
     } catch {
@@ -1233,11 +1299,14 @@ export function OperationsPortal({
     }
 
     justStoppedUntilRef.current = 0;
+    explicitStartPendingRef.current = true;
+    setAdminStopNotice(null);
     setSharingBanner(null);
     setTourLoadedBanner(null);
     setIsSharing(true);
 
     if (currentCoords) {
+      explicitStartPendingRef.current = false;
       void sendDriverLocation({
         driverId: driver.driverId,
         driverName: driver.name,
@@ -1254,6 +1323,7 @@ export function OperationsPortal({
           routePolylineRef.current.length >= 2
             ? routePolylineRef.current
             : undefined,
+        explicitStart: true,
       });
     }
 
@@ -1271,6 +1341,7 @@ export function OperationsPortal({
   };
 
   const handleStopSharing = async () => {
+    explicitStartPendingRef.current = false;
     justStoppedUntilRef.current = Date.now() + 4000;
     stopGpsWatch();
     setIsSharing(false);
@@ -1296,6 +1367,7 @@ export function OperationsPortal({
     } catch {
       // Ignore storage error
     }
+    explicitStartPendingRef.current = false;
     hydratedDriverKeyRef.current = null;
     lastGpsFixRef.current = null;
     setDriverToken(null);
@@ -1312,6 +1384,7 @@ export function OperationsPortal({
     setScheduleFeedback(null);
     setStatusFeedback(null);
     setSharingBanner(null);
+    setAdminStopNotice(null);
     setBusStatus('Normal');
     setStatusNote('');
   };
@@ -1466,6 +1539,16 @@ export function OperationsPortal({
         return;
       }
       if (res.ok) {
+        if (
+          trackedAdminBusId &&
+          trackedAdminBusId.toUpperCase() === driverId.toUpperCase()
+        ) {
+          setTrackedAdminBusId(null);
+          setSelectedLiveBusId(null);
+          setAdminEndPointLoc(null);
+          setAdminRoadRoute(null);
+          setAdminFallbackPolyline(undefined);
+        }
         setAdminActionMsg(
           `Stopped live location sharing for Bus ${busNo} (${driverId}).`
         );
@@ -1474,6 +1557,149 @@ export function OperationsPortal({
       setAdminActionMsg('Failed to stop driver sharing.');
     }
   };
+
+  // Tracked Admin Live Bus + End Point geocoding & OSRM road route
+  const trackedAdminBus: LiveBus | null =
+    trackedAdminBusId
+      ? liveBuses.find(
+          (b) => b.driverId.toUpperCase() === trackedAdminBusId.toUpperCase()
+        ) ?? null
+      : null;
+
+  useEffect(() => {
+    if (
+      trackedAdminBusId &&
+      !liveBuses.some(
+        (b) => b.driverId.toUpperCase() === trackedAdminBusId.toUpperCase()
+      )
+    ) {
+      setTrackedAdminBusId(null);
+      setSelectedLiveBusId(null);
+      setAdminEndPointLoc(null);
+      setAdminRoadRoute(null);
+      setAdminFallbackPolyline(undefined);
+      lastAdminRoadRef.current = null;
+    }
+  }, [liveBuses, trackedAdminBusId]);
+
+  useEffect(() => {
+    if (adminSubView !== 'live' || !trackedAdminBus) {
+      setAdminEndPointLoc(null);
+      setAdminFallbackPolyline(undefined);
+      return;
+    }
+    let cancelled = false;
+    const bus = trackedAdminBus;
+    const near = { lat: bus.lat, lng: bus.lng };
+
+    void (async () => {
+      const endPt = await geocodePlace(bus.endPoint, near);
+      if (cancelled) return;
+      if (endPt) {
+        setAdminEndPointLoc({
+          lat: endPt.lat,
+          lng: endPt.lng,
+          label: bus.endPoint,
+        });
+      } else {
+        setAdminEndPointLoc(null);
+      }
+
+      if (!bus.routeCoordinates || bus.routeCoordinates.length < 2) {
+        const names = [
+          bus.startPoint,
+          ...(bus.routeStops || []),
+          bus.endPoint,
+        ].filter(Boolean);
+        const waypoints: Array<{ lat: number; lng: number }> = [];
+        for (const name of names) {
+          const pt = await geocodePlace(name, near);
+          if (cancelled) return;
+          if (pt) waypoints.push({ lat: pt.lat, lng: pt.lng });
+        }
+        if (waypoints.length >= 2 && !cancelled) {
+          const poly = await fetchRoadRoutePolyline(waypoints);
+          if (!cancelled && poly.length >= 2) {
+            setAdminFallbackPolyline(poly);
+          }
+        }
+      } else {
+        setAdminFallbackPolyline(undefined);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    adminSubView,
+    trackedAdminBus?.driverId,
+    trackedAdminBus?.startPoint,
+    trackedAdminBus?.endPoint,
+  ]);
+
+  useEffect(() => {
+    if (adminSubView !== 'live' || !trackedAdminBus || !adminEndPointLoc) {
+      setAdminRoadRoute(null);
+      setAdminRouteLoading(false);
+      lastAdminRoadRef.current = null;
+      return;
+    }
+
+    const prev = lastAdminRoadRef.current;
+    if (prev && prev.driverId !== trackedAdminBus.driverId) {
+      setAdminRoadRoute(null);
+      lastAdminRoadRef.current = null;
+    } else if (prev && prev.driverId === trackedAdminBus.driverId) {
+      const busMovedKm = haversineDistanceKm(
+        prev.busLat,
+        prev.busLng,
+        trackedAdminBus.lat,
+        trackedAdminBus.lng
+      );
+      const endMovedKm = haversineDistanceKm(
+        prev.endLat,
+        prev.endLng,
+        adminEndPointLoc.lat,
+        adminEndPointLoc.lng
+      );
+      if (busMovedKm < 0.04 && endMovedKm < 0.04) {
+        return;
+      }
+    }
+
+    const controller = new AbortController();
+    setAdminRouteLoading(true);
+    void fetchRoadRouteInfo(
+      { lat: trackedAdminBus.lat, lng: trackedAdminBus.lng },
+      { lat: adminEndPointLoc.lat, lng: adminEndPointLoc.lng },
+      controller.signal
+    ).then((info) => {
+      if (controller.signal.aborted) return;
+      if (info) {
+        lastAdminRoadRef.current = {
+          driverId: trackedAdminBus.driverId,
+          busLat: trackedAdminBus.lat,
+          busLng: trackedAdminBus.lng,
+          endLat: adminEndPointLoc.lat,
+          endLng: adminEndPointLoc.lng,
+        };
+        setAdminRoadRoute(info);
+      }
+      setAdminRouteLoading(false);
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [
+    adminSubView,
+    trackedAdminBus?.driverId,
+    trackedAdminBus?.lat,
+    trackedAdminBus?.lng,
+    adminEndPointLoc?.lat,
+    adminEndPointLoc?.lng,
+  ]);
 
   const handleSaveTiming = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1545,7 +1771,9 @@ export function OperationsPortal({
   };
 
   const currentDriverBus: LiveBus | undefined = driver
-    ? liveBuses.find((b) => b.driverId === driver.driverId)
+    ? liveBuses.find(
+        (b) => b.driverId.toUpperCase() === driver.driverId.toUpperCase()
+      )
     : undefined;
 
   const displayedSpeedKmh = (() => {
@@ -1688,6 +1916,8 @@ export function OperationsPortal({
                     onClick={() => {
                       setDriverAuthMode('login');
                       setDriverAuthError(null);
+                      setDriverIdInput('');
+                      setPinInput('');
                     }}
                     className={`flex-1 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                       driverAuthMode === 'login'
@@ -1703,6 +1933,13 @@ export function OperationsPortal({
                       setDriverAuthMode('register');
                       setDriverAuthError(null);
                       setDriverAuthNotice(null);
+                      setDriverIdInput('');
+                      setPinInput('');
+                      setNameInput('');
+                      setBusNoInput('');
+                      setPhoneInput('');
+                      setLicenseNumberInput('');
+                      setLicenseImageData('');
                     }}
                     className={`flex-1 py-2 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
                       driverAuthMode === 'register'
@@ -1721,7 +1958,11 @@ export function OperationsPortal({
                   </div>
                 )}
 
-                <form onSubmit={handleDriverAuth} className="space-y-4">
+                <form
+                  onSubmit={handleDriverAuth}
+                  autoComplete="off"
+                  className="space-y-4"
+                >
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                       {t.driverId}
@@ -1729,6 +1970,7 @@ export function OperationsPortal({
                     <input
                       type="text"
                       required
+                      autoComplete="off"
                       value={driverIdInput}
                       onChange={(e) => setDriverIdInput(e.target.value)}
                       placeholder="e.g. DRV-105"
@@ -1745,6 +1987,7 @@ export function OperationsPortal({
                         <input
                           type="text"
                           required
+                          autoComplete="off"
                           value={nameInput}
                           onChange={(e) => setNameInput(e.target.value)}
                           placeholder={lang === 'kn' ? 'ಪೂರ್ಣ ಹೆಸರು' : 'Full name'}
@@ -1758,6 +2001,7 @@ export function OperationsPortal({
                         <input
                           type="text"
                           required
+                          autoComplete="off"
                           value={busNoInput}
                           onChange={(e) => setBusNoInput(e.target.value)}
                           placeholder="e.g. 105-B"
@@ -1773,6 +2017,7 @@ export function OperationsPortal({
                           <input
                             type="tel"
                             required
+                            autoComplete="off"
                             value={phoneInput}
                             onChange={(e) => setPhoneInput(e.target.value)}
                             placeholder="e.g. +91 98765 43210"
@@ -1789,6 +2034,7 @@ export function OperationsPortal({
                           <input
                             type="text"
                             required
+                            autoComplete="off"
                             value={licenseNumberInput}
                             onChange={(e) => setLicenseNumberInput(e.target.value)}
                             placeholder="e.g. KA01-2023-0045123"
@@ -1851,6 +2097,7 @@ export function OperationsPortal({
                     <input
                       type="password"
                       required
+                      autoComplete="new-password"
                       value={pinInput}
                       onChange={(e) => setPinInput(e.target.value)}
                       placeholder="4-digit PIN"
@@ -1908,6 +2155,30 @@ export function OperationsPortal({
                   </strong>
                   )
                 </p>
+
+                {adminStopNotice && (
+                  <div className="mb-5 p-4 rounded-xl bg-red-600 text-white text-left flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs font-bold uppercase tracking-wide">
+                          {t.stoppedByAdminTitle}
+                        </p>
+                        <p className="text-sm font-medium mt-0.5">
+                          {adminStopNotice}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAdminStopNotice(null)}
+                      aria-label={t.close}
+                      className="min-w-[30px] min-h-[30px] rounded-md bg-red-700 hover:bg-red-800 flex items-center justify-center shrink-0 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
 
                 {permissionError && (
                   <div className="mb-5 p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 text-left">
@@ -2000,6 +2271,30 @@ export function OperationsPortal({
                   </button>
                 </div>
               </div>
+
+              {adminStopNotice && (
+                <div className="mb-4 p-4 rounded-xl bg-red-600 text-white flex items-start justify-between gap-3 shadow-md">
+                  <div className="flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wide">
+                        {t.stoppedByAdminTitle}
+                      </p>
+                      <p className="text-sm font-medium mt-0.5">
+                        {adminStopNotice}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAdminStopNotice(null)}
+                    aria-label={t.close}
+                    className="min-w-[32px] min-h-[32px] rounded-md bg-red-700 hover:bg-red-800 flex items-center justify-center shrink-0 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
 
               {isSharing && (
                 <div className="mb-4 p-4 rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2532,20 +2827,32 @@ export function OperationsPortal({
                         className="bg-red-600 hover:bg-red-700 text-white border-2 border-red-200 rounded-xl p-4 shadow-2xl cursor-pointer transition-colors"
                       >
                         <div className="flex items-start justify-between gap-3">
-                          <div className="flex items-start gap-3 min-w-0">
+                          <div className="flex items-start gap-3 min-w-0 flex-1">
                             <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-white animate-pulse" />
-                            <div className="min-w-0">
+                            <div className="min-w-0 flex-1">
                               <p className="text-sm font-bold leading-snug">
                                 {`The bus no. ${alert.busNo} is stopped at location "${alert.place}"`}
                               </p>
                               <p className="text-xs text-red-100 mt-1 font-medium">
                                 {`${t.stoppedForMinutesLabel}: ${liveMins} min · ${t.mobileNumber}: ${alert.driverPhone || '—'}`}
                               </p>
-                              <p className="text-[11px] text-red-100/90 mt-1 underline">
-                                {lang === 'kn'
-                                  ? 'ಚಾಲಕನ ವಿವರಗಳನ್ನು ನೋಡಲು ಕ್ಲಿಕ್ ಮಾಡಿ'
-                                  : 'Click popup to inspect driver location, duration & mobile'}
-                              </p>
+                              <div className="flex flex-wrap items-center gap-2 mt-2">
+                                {alert.driverPhone && (
+                                  <a
+                                    href={toTelHref(alert.driverPhone)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    className="px-2.5 py-1 rounded-md bg-white text-red-700 hover:bg-red-50 text-xs font-bold inline-flex items-center gap-1 whitespace-nowrap"
+                                  >
+                                    <Phone className="w-3 h-3" />
+                                    <span>{t.callDriverBtn}</span>
+                                  </a>
+                                )}
+                                <span className="text-[11px] text-red-100/90 underline">
+                                  {lang === 'kn'
+                                    ? 'ಚಾಲಕನ ವಿವರಗಳನ್ನು ನೋಡಲು ಕ್ಲಿಕ್ ಮಾಡಿ'
+                                    : 'Click popup to view driver details'}
+                                </span>
+                              </div>
                             </div>
                           </div>
                           <button
@@ -2693,7 +3000,11 @@ export function OperationsPortal({
 
                 <button
                   type="button"
-                  onClick={() => setAdminSubView('live')}
+                  onClick={() => {
+                    setTrackedAdminBusId(null);
+                    setSelectedLiveBusId(null);
+                    setAdminSubView('live');
+                  }}
                   className="group text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-600 dark:hover:border-blue-500 rounded-2xl p-6 transition-all shadow-xs cursor-pointer min-h-[172px] flex flex-col justify-between"
                 >
                   <div className="flex items-center justify-between">
@@ -3052,6 +3363,8 @@ export function OperationsPortal({
                         type="button"
                         onClick={() => {
                           setAdminActionMsg(null);
+                          setTrackedAdminBusId(null);
+                          setSelectedLiveBusId(null);
                           setAdminSubView('dashboard');
                         }}
                         className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
@@ -3059,9 +3372,24 @@ export function OperationsPortal({
                         <ArrowLeft className="w-4 h-4" />
                         <span>{t.back}</span>
                       </button>
-                      <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                        {t.liveBusesMonitor}
-                      </h1>
+                      <div>
+                        <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+                          {t.liveBusesMonitor}
+                        </h1>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          {trackedAdminBus
+                            ? `${t.busNo} ${trackedAdminBus.busNo} · ${t.endPointLabel}: ${trackedAdminBus.endPoint}${
+                                adminRoadRoute
+                                  ? ` · ${formatEtaText(
+                                      adminRoadRoute.durationMinutes
+                                    )} (${adminRoadRoute.distanceKm.toFixed(1)} km)`
+                                  : adminRouteLoading
+                                  ? ' · ...'
+                                  : ''
+                              }`
+                            : t.selectRouteToTrackHint}
+                        </p>
+                      </div>
                     </div>
 
                     <form
@@ -3141,24 +3469,33 @@ export function OperationsPortal({
                       ) : (
                         <div className="divide-y divide-slate-200 dark:divide-slate-800 overflow-y-auto max-h-[540px]">
                           {filteredLiveBuses.map((bus) => {
+                            const isTracked =
+                              trackedAdminBusId?.toUpperCase() ===
+                              bus.driverId.toUpperCase();
                             const isIncident =
                               bus.busStatus && bus.busStatus !== 'Normal';
+                            const handleToggleTrack = () => {
+                              if (isTracked) {
+                                setTrackedAdminBusId(null);
+                                setSelectedLiveBusId(null);
+                              } else {
+                                setTrackedAdminBusId(bus.driverId);
+                                setSelectedLiveBusId(bus.driverId);
+                              }
+                            };
+
                             return (
                               <div
                                 key={bus.driverId}
                                 className={`p-4 transition-colors ${
-                                  selectedLiveBusId === bus.driverId
-                                    ? 'bg-blue-50/70 dark:bg-blue-950/40'
+                                  isTracked
+                                    ? 'bg-blue-50/75 dark:bg-blue-950/35'
                                     : ''
                                 }`}
                               >
-                                <div className="flex items-start justify-between gap-3">
-                                  <button
-                                    type="button"
-                                    onClick={() => setSelectedLiveBusId(bus.driverId)}
-                                    className="text-left cursor-pointer flex-1"
-                                  >
-                                    <div className="flex items-center gap-2 text-sm">
+                                <div className="flex items-start justify-between gap-3 mb-2">
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-2 text-sm">
                                       <span className="font-mono font-bold text-slate-900 dark:text-white">
                                         {bus.busNo}
                                       </span>
@@ -3167,55 +3504,116 @@ export function OperationsPortal({
                                         {bus.driverName} ({bus.driverId})
                                       </span>
                                     </div>
-                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                                    <p className="text-xs font-medium text-slate-700 dark:text-slate-300 mt-1">
                                       {bus.startPoint} → {bus.endPoint}
                                     </p>
-                                    {bus.driverPhone && (
-                                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                                        {t.mobileNumber}: {bus.driverPhone}
-                                      </p>
-                                    )}
+                                  </div>
 
-                                    {isIncident && (
-                                      <p
-                                        className={`text-xs font-semibold mt-1.5 flex items-center gap-1.5 ${
-                                          bus.busStatus === 'Delayed'
-                                            ? 'text-amber-700 dark:text-amber-400'
-                                            : 'text-red-600 dark:text-red-400'
-                                        }`}
-                                      >
-                                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                                        <span>
-                                          {t.incidentLabels[bus.busStatus] ||
-                                            bus.busStatus}
-                                          {bus.statusNote
-                                            ? ` — ${bus.statusNote}`
-                                            : ''}
-                                        </span>
-                                      </p>
-                                    )}
-
-                                    <p className="text-xs text-blue-700 dark:text-blue-400 mt-1">
-                                      {bus.directionText} ·{' '}
-                                      <span className="font-mono tabular-nums">
-                                        {bus.speedKmh} km/h
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={handleToggleTrack}
+                                      className={`min-h-[34px] px-3 py-1 rounded-lg text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+                                        isTracked
+                                          ? 'bg-blue-700 dark:bg-blue-600 text-white'
+                                          : 'border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/60'
+                                      }`}
+                                    >
+                                      <Navigation className="w-3 h-3" />
+                                      <span>
+                                        {isTracked
+                                          ? t.trackingActiveBtn
+                                          : t.trackRouteBtn}
                                       </span>
-                                    </p>
-                                  </button>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleStopDriverSharing(
+                                          bus.driverId,
+                                          bus.busNo
+                                        )
+                                      }
+                                      className="min-h-[34px] px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors"
+                                    >
+                                      <Square className="w-3 h-3" />
+                                      <span>{t.stopSharing}</span>
+                                    </button>
+                                  </div>
+                                </div>
 
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleStopDriverSharing(
-                                        bus.driverId,
-                                        bus.busNo
-                                      )
-                                    }
-                                    className="min-h-[40px] px-3 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                                {bus.routeStops.length > 0 && (
+                                  <p className="text-xs text-slate-500 dark:text-slate-400 mb-1.5">
+                                    {t.stopsVia}: {bus.routeStops.join(' · ')}
+                                  </p>
+                                )}
+
+                                {(bus.departureTime || bus.reachingTime) && (
+                                  <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-400 font-mono mb-1.5 tabular-nums">
+                                    {bus.departureTime && (
+                                      <span>
+                                        {t.departureTime}: {bus.departureTime}
+                                      </span>
+                                    )}
+                                    {bus.reachingTime && (
+                                      <span>
+                                        {t.reachingTime}: {bus.reachingTime}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+
+                                {bus.driverPhone && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400 mb-1.5">
+                                    <span className="font-mono">
+                                      {t.mobileNumber}: {bus.driverPhone}
+                                    </span>
+                                    <a
+                                      href={toTelHref(bus.driverPhone)}
+                                      className="inline-flex items-center gap-1 font-semibold text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap"
+                                    >
+                                      <Phone className="w-3 h-3" />
+                                      <span>{t.callDriverBtn}</span>
+                                    </a>
+                                  </div>
+                                )}
+
+                                {isIncident && (
+                                  <p
+                                    className={`text-xs font-semibold my-1.5 flex items-center gap-1.5 ${
+                                      bus.busStatus === 'Delayed'
+                                        ? 'text-amber-700 dark:text-amber-400'
+                                        : 'text-red-600 dark:text-red-400'
+                                    }`}
                                   >
-                                    <Square className="w-3.5 h-3.5" />
-                                    <span>{t.stopSharing}</span>
-                                  </button>
+                                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                    <span>
+                                      {t.incidentLabels[bus.busStatus] ||
+                                        bus.busStatus}
+                                      {bus.statusNote
+                                        ? ` — ${bus.statusNote}`
+                                        : ''}
+                                    </span>
+                                  </p>
+                                )}
+
+                                {isTracked && adminRoadRoute && (
+                                  <p className="text-xs font-semibold text-blue-700 dark:text-blue-400 mb-1.5 font-mono tabular-nums">
+                                    {t.endPointLabel} ({bus.endPoint}):{' '}
+                                    {formatEtaText(
+                                      adminRoadRoute.durationMinutes
+                                    )}{' '}
+                                    · {adminRoadRoute.distanceKm.toFixed(1)} km
+                                  </p>
+                                )}
+
+                                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                                  <span className="text-blue-700 dark:text-blue-400 font-medium truncate">
+                                    {bus.directionText}
+                                  </span>
+                                  <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 shrink-0 tabular-nums">
+                                    {bus.speedKmh} km/h
+                                  </span>
                                 </div>
                               </div>
                             );
@@ -3226,9 +3624,15 @@ export function OperationsPortal({
 
                     <section className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden h-[440px] sm:h-[540px] lg:h-[calc(100vh-190px)] min-h-[400px]">
                       <LiveTransitMap
-                        liveBuses={filteredLiveBuses}
-                        selectedBusId={selectedLiveBusId}
-                        onSelectBus={(id) => setSelectedLiveBusId(id)}
+                        liveBuses={trackedAdminBus ? [trackedAdminBus] : []}
+                        selectedBusId={trackedAdminBus?.driverId ?? null}
+                        destinationLocation={adminEndPointLoc}
+                        roadRoute={adminRoadRoute}
+                        previewPolyline={adminFallbackPolyline}
+                        onSelectBus={(id) => {
+                          setTrackedAdminBusId(id);
+                          setSelectedLiveBusId(id);
+                        }}
                         theme={theme}
                       />
                     </section>
@@ -3749,10 +4153,20 @@ export function OperationsPortal({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-2">
+                  {selectedStoppedAlert.driverPhone && (
+                    <a
+                      href={toTelHref(selectedStoppedAlert.driverPhone)}
+                      className="min-h-[42px] px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Phone className="w-4 h-4" />
+                      <span>{t.callDriverBtn}</span>
+                    </a>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
                       setSelectedLiveBusId(selectedStoppedAlert.driverId);
+                      setTrackedAdminBusId(selectedStoppedAlert.driverId);
                       setAdminSubView('live');
                       setSelectedStoppedAlert(null);
                     }}

@@ -642,23 +642,6 @@ export function UserPortal({
               {t.appName}
             </button>
 
-            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300">
-              <button
-                type="button"
-                onClick={() => setView('timings')}
-                className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer py-2"
-              >
-                {t.busTiming}
-              </button>
-              <button
-                type="button"
-                onClick={() => setView('track')}
-                className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer py-2"
-              >
-                {t.trackBus}
-              </button>
-            </nav>
-
             <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
               <PWAInstallButton lang={lang} />
               <LanguageToggle lang={lang} onToggle={onToggleLang} />

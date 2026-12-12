@@ -1,18 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as d3 from 'd3';
 import {
+  Activity,
+  AlertTriangle,
   ArrowLeft,
   BarChart3,
   Clock,
-  Filter,
+  ChevronRight,
+  LogIn,
+  Navigation,
   RefreshCw,
-  TrendingUp,
+  Search,
+  Timer,
+  Users,
 } from 'lucide-react';
 import { TRANSLATIONS } from '../i18n/translations';
 import {
   AppLang,
   DailyPunctualityPoint,
-  DriverPerformanceSummary,
+  DriverDetailedSummary,
   PerformanceOverviewData,
   ThemeMode,
 } from '../types';
@@ -47,7 +53,8 @@ export function PerformanceOverview({
   const t = TRANSLATIONS[lang];
   const isDark = theme === 'dark';
 
-  const [selectedDriverId, setSelectedDriverId] = useState<string>('ALL');
+  const [selectedDriverId, setSelectedDriverId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [data, setData] = useState<PerformanceOverviewData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -57,16 +64,12 @@ export function PerformanceOverview({
   const [trendWidth, setTrendWidth] = useState(640);
   const [hoveredDay, setHoveredDay] = useState<HoveredDayState | null>(null);
 
-  const barContainerRef = useRef<HTMLDivElement | null>(null);
-  const barSvgRef = useRef<SVGSVGElement | null>(null);
-  const [barWidth, setBarWidth] = useState(480);
-
   const fetchPerformance = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const params = new URLSearchParams({ days: '30' });
-      if (selectedDriverId !== 'ALL') {
+      if (selectedDriverId) {
         params.set('driverId', selectedDriverId);
       }
       const res = await fetch(`/api/admin/performance?${params.toString()}`, {
@@ -78,12 +81,12 @@ export function PerformanceOverview({
       }
       const json = await res.json();
       if (!res.ok) {
-        setError(json.error || 'Could not load punctuality metrics.');
+        setError(json.error || 'Could not load performance metrics.');
         return;
       }
       setData(json as PerformanceOverviewData);
     } catch {
-      setError('Network error while loading 30-day punctuality analytics.');
+      setError('Network error while loading 30-day driver analytics.');
     } finally {
       setLoading(false);
     }
@@ -93,33 +96,34 @@ export function PerformanceOverview({
     void fetchPerformance();
   }, [fetchPerformance]);
 
-  // Responsive container measurement for D3 charts
+  // Responsive container measurement for D3 chart in driver detail view
   useEffect(() => {
     const trendEl = trendContainerRef.current;
-    const barEl = barContainerRef.current;
-    if (!trendEl && !barEl) return;
+    if (!trendEl) return;
+
+    const initialW = Math.floor(trendEl.getBoundingClientRect().width);
+    if (initialW > 0) setTrendWidth(initialW);
 
     const observer = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const w = Math.floor(entry.contentRect.width);
-        if (w <= 0) continue;
-        if (entry.target === trendEl) setTrendWidth(w);
-        if (entry.target === barEl) setBarWidth(w);
+        if (w > 0) setTrendWidth(w);
       }
     });
-    if (trendEl) observer.observe(trendEl);
-    if (barEl) observer.observe(barEl);
+    observer.observe(trendEl);
 
     return () => observer.disconnect();
-  }, [data]);
+  }, [data, selectedDriverId]);
 
-  // D3 Chart 1: 30-Day Punctuality Trend (Area + Line + Target Line + Hover Crosshair)
+  // D3 Chart: 30-Day Punctuality Trend (Area + Line + Target Line + Hover Crosshair)
   useEffect(() => {
     const svgEl = trendSvgRef.current;
-    if (!svgEl || !data || data.dailySeries.length === 0) return;
+    if (!selectedDriverId || !svgEl || !data || data.dailySeries.length === 0) {
+      return;
+    }
 
     const width = Math.max(300, trendWidth);
-    const height = 280;
+    const height = 260;
     const margin = { top: 20, right: 20, bottom: 34, left: 44 };
     const innerWidth = width - margin.left - margin.right;
     const innerHeight = height - margin.top - margin.bottom;
@@ -143,9 +147,7 @@ export function PerformanceOverview({
 
     const xScale = d3
       .scaleUtc()
-      .domain(
-        d3.extent(parsedPoints, (d) => d.dateObj) as [Date, Date]
-      )
+      .domain(d3.extent(parsedPoints, (d) => d.dateObj) as [Date, Date])
       .range([0, innerWidth]);
 
     const yScale = d3.scaleLinear().domain([0, 100]).range([innerHeight, 0]);
@@ -178,7 +180,6 @@ export function PerformanceOverview({
     const textColor = isDark ? '#94a3b8' : '#64748b';
     const lineStroke = isDark ? '#60a5fa' : '#1d4ed8';
 
-    // Horizontal gridlines (0%, 25%, 50%, 75%, 100%)
     const yTicks = [0, 25, 50, 75, 100];
     g.selectAll('.y-grid')
       .data(yTicks)
@@ -191,7 +192,6 @@ export function PerformanceOverview({
       .attr('stroke', gridStroke)
       .attr('stroke-width', 1);
 
-    // 90% Target SLA reference line
     const targetY = yScale(90);
     g.append('line')
       .attr('x1', 0)
@@ -212,7 +212,6 @@ export function PerformanceOverview({
       .style('font-weight', '600')
       .text('90% Target');
 
-    // Axes
     const xAxis = d3
       .axisBottom<Date>(xScale)
       .ticks(width < 480 ? 5 : 7)
@@ -285,7 +284,6 @@ export function PerformanceOverview({
         .attr('stroke-width', 1.5);
     }
 
-    // Crosshair & Hover Overlay
     const crosshair = g
       .append('line')
       .attr('y1', 0)
@@ -347,205 +345,105 @@ export function PerformanceOverview({
         focusRing.style('opacity', 0);
         setHoveredDay(null);
       });
-  }, [data, trendWidth, isDark]);
+  }, [data, selectedDriverId, trendWidth, isDark]);
 
-  // D3 Chart 2: Driver Punctuality Horizontal Bar Ranking
-  useEffect(() => {
-    const svgEl = barSvgRef.current;
-    if (!svgEl || !data || data.driverSummaries.length === 0) return;
-
-    const drivers = data.driverSummaries;
-    const width = Math.max(280, barWidth);
-    const barRowHeight = 42;
-    const margin = { top: 10, right: 56, bottom: 26, left: 124 };
-    const height = Math.max(
-      180,
-      margin.top + margin.bottom + drivers.length * barRowHeight
+  const driversList: DriverDetailedSummary[] = useMemo(() => {
+    const raw = data?.drivers ?? [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return raw;
+    return raw.filter((drv) =>
+      [drv.driverId, drv.busNo, drv.driverName]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
     );
-    const innerWidth = Math.max(100, width - margin.left - margin.right);
-    const innerHeight = height - margin.top - margin.bottom;
+  }, [data, searchQuery]);
 
-    const svg = d3.select(svgEl);
-    svg.selectAll('*').remove();
-    svg.attr('viewBox', `0 0 ${width} ${height}`);
+  const selectedDriver: DriverDetailedSummary | null = useMemo(() => {
+    if (!selectedDriverId || !data?.drivers) return null;
+    return (
+      data.drivers.find(
+        (d) => d.driverId.toUpperCase() === selectedDriverId.toUpperCase()
+      ) ?? null
+    );
+  }, [data, selectedDriverId]);
 
-    const g = svg
-      .append('g')
-      .attr('transform', `translate(${margin.left},${margin.top})`);
-
-    const yScale = d3
-      .scaleBand<string>()
-      .domain(drivers.map((d) => d.driverId))
-      .range([0, innerHeight])
-      .padding(0.32);
-
-    const xScale = d3.scaleLinear().domain([0, 100]).range([0, innerWidth]);
-
-    const trackFill = isDark ? '#0f172a' : '#f1f5f9';
-    const labelColor = isDark ? '#e2e8f0' : '#1e293b';
-    const subLabelColor = isDark ? '#94a3b8' : '#64748b';
-    const gridStroke = isDark ? '#1e293b' : '#e2e8f0';
-
-    // X-axis ticks
-    const xAxis = d3
-      .axisBottom<number>(xScale)
-      .tickValues([0, 50, 75, 90, 100])
-      .tickFormat((d) => `${d}%`);
-
-    g.append('g')
-      .attr('transform', `translate(0,${innerHeight})`)
-      .call(xAxis)
-      .call((axis) => axis.select('.domain').attr('stroke', gridStroke))
-      .call((axis) => axis.selectAll('.tick line').attr('stroke', gridStroke))
-      .call((axis) =>
-        axis
-          .selectAll('.tick text')
-          .attr('fill', subLabelColor)
-          .style('font-size', '10px')
-          .style('font-variant-numeric', 'tabular-nums')
-      );
-
-    // 90% Target vertical line
-    g.append('line')
-      .attr('x1', xScale(90))
-      .attr('x2', xScale(90))
-      .attr('y1', 0)
-      .attr('y2', innerHeight)
-      .attr('stroke', isDark ? '#34d399' : '#16a34a')
-      .attr('stroke-width', 1)
-      .attr('stroke-dasharray', '3,3')
-      .attr('opacity', 0.6);
-
-    const rows = g
-      .selectAll('.driver-bar-row')
-      .data(drivers)
-      .enter()
-      .append('g')
-      .attr('class', 'driver-bar-row')
-      .style('cursor', 'pointer')
-      .on('click', (_event, d: DriverPerformanceSummary) => {
-        setSelectedDriverId((cur) =>
-          cur === d.driverId ? 'ALL' : d.driverId
-        );
-      });
-
-    // Background tracks
-    rows
-      .append('rect')
-      .attr('x', 0)
-      .attr('y', (d) => yScale(d.driverId) ?? 0)
-      .attr('width', innerWidth)
-      .attr('height', yScale.bandwidth())
-      .attr('rx', 5)
-      .attr('fill', trackFill);
-
-    // Active value bars
-    rows
-      .append('rect')
-      .attr('x', 0)
-      .attr('y', (d) => yScale(d.driverId) ?? 0)
-      .attr('width', (d) => Math.max(4, xScale(d.punctualityPct)))
-      .attr('height', yScale.bandwidth())
-      .attr('rx', 5)
-      .attr('fill', (d) => getPunctualityColor(d.punctualityPct, isDark))
-      .attr('opacity', (d) =>
-        selectedDriverId === 'ALL' || selectedDriverId === d.driverId ? 1 : 0.35
-      );
-
-    // Driver name + bus left labels
-    rows
-      .append('text')
-      .attr('x', -10)
-      .attr('y', (d) => (yScale(d.driverId) ?? 0) + yScale.bandwidth() / 2 - 2)
-      .attr('text-anchor', 'end')
-      .attr('fill', labelColor)
-      .style('font-size', '12px')
-      .style('font-weight', '600')
-      .text((d) =>
-        d.driverName.length > 14
-          ? `${d.driverName.slice(0, 13)}…`
-          : d.driverName
-      );
-
-    rows
-      .append('text')
-      .attr('x', -10)
-      .attr('y', (d) => (yScale(d.driverId) ?? 0) + yScale.bandwidth() / 2 + 11)
-      .attr('text-anchor', 'end')
-      .attr('fill', subLabelColor)
-      .style('font-size', '10px')
-      .style('font-family', 'ui-monospace, SFMono-Regular, monospace')
-      .text((d) => d.busNo);
-
-    // Percentage right labels
-    rows
-      .append('text')
-      .attr('x', innerWidth + 8)
-      .attr('y', (d) => (yScale(d.driverId) ?? 0) + yScale.bandwidth() / 2 + 4)
-      .attr('fill', labelColor)
-      .style('font-size', '12px')
-      .style('font-weight', '700')
-      .style('font-family', 'ui-monospace, SFMono-Regular, monospace')
-      .style('font-variant-numeric', 'tabular-nums')
-      .text((d) => `${d.punctualityPct.toFixed(1)}%`);
-  }, [data, barWidth, isDark, selectedDriverId]);
+  const recentActivityDays = useMemo(() => {
+    if (!data?.dailySeries) return [];
+    return [...data.dailySeries]
+      .reverse()
+      .filter(
+        (d) =>
+          (d.logins ?? 0) > 0 ||
+          (d.kmDriven ?? 0) > 0 ||
+          d.totalTrips > 0
+      )
+      .slice(0, 14);
+  }, [data]);
 
   return (
     <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
-      {/* Header & Controls */}
+      {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={onBack}
-            className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
-          >
-            <ArrowLeft className="w-4 h-4" />
-            <span>{t.back}</span>
-          </button>
+          {selectedDriverId ? (
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedDriverId(null);
+                setHoveredDay(null);
+              }}
+              className="min-h-[44px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer whitespace-nowrap"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>{t.backToAllDrivers}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onBack}
+              className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer whitespace-nowrap"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>{t.back}</span>
+            </button>
+          )}
           <div>
             <h1 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <BarChart3 className="w-5 h-5 text-blue-700 dark:text-blue-400" />
-              <span>{t.performanceOverview}</span>
+              <span>
+                {selectedDriver
+                  ? `${selectedDriver.driverName} · Bus ${selectedDriver.busNo}`
+                  : t.performanceOverview}
+              </span>
             </h1>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-              {t.performanceOverviewDesc}
+              {selectedDriver
+                ? `${t.driverId}: ${selectedDriver.driverId} · 30-Day Operational Telemetry`
+                : t.allDriversDirectoryDesc}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-3 min-h-[42px]">
-            <Filter className="w-4 h-4 text-slate-400 shrink-0" />
-            <select
-              aria-label="Filter by driver"
-              value={selectedDriverId}
-              onChange={(e) => setSelectedDriverId(e.target.value)}
-              className="bg-transparent text-xs sm:text-sm font-medium text-slate-900 dark:text-white focus:outline-none cursor-pointer"
-            >
-              <option
-                value="ALL"
-                className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-              >
-                {lang === 'kn' ? 'ಎಲ್ಲಾ ಚಾಲಕರು (30 ದಿನ)' : 'All Drivers (Last 30 Days)'}
-              </option>
-              {data?.driverSummaries.map((drv) => (
-                <option
-                  key={drv.driverId}
-                  value={drv.driverId}
-                  className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-                >
-                  {drv.driverName} · {drv.busNo}
-                </option>
-              ))}
-            </select>
-          </div>
+          {!selectedDriverId && (
+            <div className="relative">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t.searchDriverPlaceholder}
+                className="min-h-[42px] pl-9 pr-3.5 py-2 w-64 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
+          )}
 
           <button
             type="button"
             onClick={() => void fetchPerformance()}
             disabled={loading}
-            className="min-h-[42px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="min-h-[42px] px-3.5 py-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-medium text-slate-700 dark:text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
             <span>{lang === 'kn' ? 'ರಿಫ್ರೆಶ್' : 'Refresh'}</span>
@@ -562,88 +460,220 @@ export function PerformanceOverview({
       {loading && !data ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center text-sm text-slate-500 dark:text-slate-400">
           {lang === 'kn'
-            ? '30 ದಿನಗಳ ಸಮಯಪಾಲನೆ ವರದಿ ಲೋಡ್ ಆಗುತ್ತಿದೆ...'
-            : 'Loading 30-day driver punctuality analytics...'}
+            ? 'ಚಾಲಕರ ಕಾರ್ಯಕ್ಷಮತೆ ವಿವರಗಳು ಲೋಡ್ ಆಗುತ್ತಿವೆ...'
+            : 'Loading driver directory and performance analytics...'}
         </div>
-      ) : !data || data.kpis.totalTrips === 0 ? (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-12 text-center">
-          <TrendingUp className="w-8 h-8 text-slate-400 mx-auto mb-3" />
-          <p className="text-base font-semibold text-slate-900 dark:text-white mb-1">
-            {lang === 'kn'
-              ? 'ಕಳೆದ 30 ದಿನಗಳಲ್ಲಿ ಯಾವುದೇ ಪ್ರಯಾಣದ ದಾಖಲೆಗಳಿಲ್ಲ'
-              : 'No trip punctuality records logged in the last 30 days'}
-          </p>
-          <p className="text-sm text-slate-500 dark:text-slate-400">
-            {lang === 'kn'
-              ? 'ಚಾಲಕರು ನೇರ ಪ್ರಯಾಣವನ್ನು ಪ್ರಾರಂಭಿಸಿದಾಗ ಇಲ್ಲಿ ಅಂಕಿಅಂಶಗಳು ಕಾಣಿಸುತ್ತವೆ.'
-              : 'Metrics appear automatically as drivers log departures and live trip statuses.'}
-          </p>
-        </div>
+      ) : !selectedDriverId ? (
+        /* ==================== INITIAL DIRECTORY VIEW: ALL DRIVERS ==================== */
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Users className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+              <span>{t.registeredDrivers}</span>
+            </h2>
+            <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+              {driversList.length} drivers
+            </span>
+          </div>
+
+          {driversList.length === 0 ? (
+            <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+              {searchQuery.trim()
+                ? `No drivers matching "${searchQuery}".`
+                : 'No registered drivers found.'}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                    <th className="py-3.5 px-5 whitespace-nowrap">
+                      {t.driverId}
+                    </th>
+                    <th className="py-3.5 px-5 whitespace-nowrap">
+                      {t.busNo}
+                    </th>
+                    <th className="py-3.5 px-5 whitespace-nowrap">
+                      {t.driverName}
+                    </th>
+                    <th className="py-3.5 px-5 text-right whitespace-nowrap">
+                      Actions
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                  {driversList.map((drv) => (
+                    <tr
+                      key={drv.driverId}
+                      className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="py-3.5 px-5 font-mono font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                        {drv.driverId}
+                      </td>
+                      <td className="py-3.5 px-5 font-mono font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                        {drv.busNo || '—'}
+                      </td>
+                      <td className="py-3.5 px-5 font-medium text-slate-900 dark:text-white whitespace-nowrap">
+                        {drv.driverName}
+                      </td>
+                      <td className="py-3.5 px-5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedDriverId(drv.driverId)}
+                          className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                        >
+                          <span>{t.viewDriverMetrics}</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
       ) : (
+        /* ==================== PER-DRIVER DETAIL VIEW ==================== */
         <div className="space-y-6">
-          {/* 4-Card KPI Strip */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* 8 Exact Metric Cards */}
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-                {lang === 'kn' ? '30 ದಿನದ ಸಮಯಪಾಲನೆ' : '30-Day On-Time Rate'}
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.dailyLoginsLabel}
+                </p>
+                <LogIn className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {selectedDriver?.dailyLoginsToday ?? 0}
               </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+                Today · {selectedDriver?.totalLogins30d ?? 0} in 30d
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.kmDrivenLabel}
+                </p>
+                <Navigation className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {(selectedDriver?.kmDriven ?? 0).toFixed(2)}{' '}
+                <span className="text-sm font-normal text-slate-500">km</span>
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+                {selectedDriver?.totalTrips ?? 0} trips logged
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.waitingTimeLabel}
+                </p>
+                <Clock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
+                {selectedDriver?.waitingMinutes ?? 0}{' '}
+                <span className="text-sm font-normal text-slate-500">min</span>
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
+                Avg delay {(selectedDriver?.avgDelayMin ?? 0).toFixed(1)} min
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.punctualityLabel}
+                </p>
+                <Activity className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
+              </div>
               <p
                 className={`text-2xl sm:text-3xl font-bold font-mono tabular-nums ${
-                  data.kpis.overallOnTimePct >= 90
+                  (selectedDriver?.totalTrips ?? 0) === 0
+                    ? 'text-slate-900 dark:text-white'
+                    : (selectedDriver?.punctualityPct ?? 0) >= 90
                     ? 'text-emerald-700 dark:text-emerald-400'
-                    : data.kpis.overallOnTimePct >= 75
+                    : (selectedDriver?.punctualityPct ?? 0) >= 75
                     ? 'text-amber-700 dark:text-amber-400'
                     : 'text-red-600 dark:text-red-400'
                 }`}
               >
-                {data.kpis.overallOnTimePct.toFixed(1)}%
+                {(selectedDriver?.punctualityPct ?? 0).toFixed(1)}%
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
-                {data.kpis.onTimeTrips} / {data.kpis.totalTrips} on-time trips
+                {selectedDriver?.onTimeTrips ?? 0} /{' '}
+                {selectedDriver?.totalTrips ?? 0} on-time
               </p>
             </div>
 
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-                {lang === 'kn' ? 'ಒಟ್ಟು ಪ್ರಯಾಣಗಳು' : 'Trips Evaluated (30d)'}
-              </p>
-              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {data.kpis.totalTrips}
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono tabular-nums">
-                {data.kpis.delayedTrips} delayed trips
-              </p>
-            </div>
-
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-                {lang === 'kn' ? 'ಸರಾಸರಿ ವಿಳಂಬ' : 'Average Departure Delay'}
-              </p>
-              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-                {data.kpis.avgDelayMin.toFixed(1)}{' '}
-                <span className="text-sm font-normal text-slate-500">min</span>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.over5MinStopsLabel}
+                </p>
+                <Timer className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-red-600 dark:text-red-400">
+                {selectedDriver?.over5MinStopsCount ?? 0}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                SLA tolerance: ≤ 5 min
+                Stops &gt; 5 minutes
               </p>
             </div>
 
             <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-                {lang === 'kn' ? 'ಅಗ್ರ ಚಾಲಕ' : 'Most Punctual Driver'}
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.delayedCountLabel}
+                </p>
+                <Clock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-amber-700 dark:text-amber-400">
+                {selectedDriver?.delayedCount ?? 0}
               </p>
-              <p className="text-lg sm:text-xl font-bold text-slate-900 dark:text-white truncate">
-                {data.kpis.topDriverName}
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Times delayed
               </p>
-              <p className="text-xs font-mono font-semibold text-emerald-700 dark:text-emerald-400 mt-1.5 tabular-nums">
-                {data.kpis.topDriverPct.toFixed(1)}% on-time
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.puncturedCountLabel}
+                </p>
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-red-600 dark:text-red-400">
+                {selectedDriver?.puncturedCount ?? 0}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Times punctured
+              </p>
+            </div>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5">
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  {t.accidentsCountLabel}
+                </p>
+                <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+              </div>
+              <p className="text-2xl sm:text-3xl font-bold font-mono tabular-nums text-red-600 dark:text-red-400">
+                {selectedDriver?.accidentsCount ?? 0}
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                Accidents reported
               </p>
             </div>
           </div>
 
-          {/* D3 Charts Row */}
+          {/* 30-Day Punctuality Chart & Daily Activity Ledger */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-            {/* D3 Trend Area/Line Chart */}
             <section className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div>
@@ -653,9 +683,7 @@ export function PerformanceOverview({
                       : '30-Day Punctuality Trend'}
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {selectedDriverId === 'ALL'
-                      ? 'Fleet-wide daily on-time percentage'
-                      : `Filtered to ${selectedDriverId}`}
+                    {selectedDriver?.driverName} ({selectedDriver?.driverId})
                   </p>
                 </div>
                 <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
@@ -677,7 +705,7 @@ export function PerformanceOverview({
               <div ref={trendContainerRef} className="relative w-full">
                 <svg
                   ref={trendSvgRef}
-                  className="w-full h-[280px] overflow-visible select-none"
+                  className="w-full h-[260px] overflow-visible select-none"
                   role="img"
                   aria-label="D3 30-day driver punctuality trend chart"
                 />
@@ -696,164 +724,77 @@ export function PerformanceOverview({
                     <div className="font-mono font-semibold text-slate-900 dark:text-white mb-0.5">
                       {hoveredDay.point.date}
                     </div>
-                    {hoveredDay.point.totalTrips > 0 ? (
-                      <div className="space-y-0.5 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    <div className="space-y-0.5 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                      <div>Logins: {hoveredDay.point.logins ?? 0}</div>
+                      <div>
+                        KM: {(hoveredDay.point.kmDriven ?? 0).toFixed(2)} km
+                      </div>
+                      {hoveredDay.point.totalTrips > 0 ? (
                         <div>
-                          On-Time:{' '}
-                          <strong className="text-slate-900 dark:text-white">
-                            {hoveredDay.point.onTimePct.toFixed(1)}%
-                          </strong>{' '}
-                          ({hoveredDay.point.onTimeTrips}/
+                          On-Time: {hoveredDay.point.onTimePct.toFixed(1)}% (
+                          {hoveredDay.point.onTimeTrips}/
                           {hoveredDay.point.totalTrips})
                         </div>
-                        <div>
-                          Avg Delay: {hoveredDay.point.avgDelayMin.toFixed(1)} min
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="text-slate-400">No trips recorded</div>
-                    )}
+                      ) : (
+                        <div className="text-slate-400">No trips recorded</div>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
             </section>
 
-            {/* D3 Driver Ranking Horizontal Bar Chart */}
-            <section className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-              <div className="flex items-center justify-between gap-2 mb-3">
-                <div>
-                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                    {lang === 'kn'
-                      ? 'ಚಾಲಕರ ಸಮಯಪಾಲನೆ ಶ್ರೇಣಿ'
-                      : 'Punctuality by Driver'}
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Click a driver bar to isolate their 30-day trend
-                  </p>
-                </div>
-                {selectedDriverId !== 'ALL' && (
-                  <button
-                    type="button"
-                    onClick={() => setSelectedDriverId('ALL')}
-                    className="text-xs font-semibold text-blue-700 dark:text-blue-400 hover:underline cursor-pointer"
-                  >
-                    Reset
-                  </button>
-                )}
+            <section className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Recent Daily Logins &amp; Distance
+                </h2>
+                <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                  {recentActivityDays.length} active days
+                </span>
               </div>
 
-              <div ref={barContainerRef} className="w-full">
-                <svg
-                  ref={barSvgRef}
-                  className="w-full select-none"
-                  role="img"
-                  aria-label="D3 driver punctuality ranking bar chart"
-                />
-              </div>
+              {recentActivityDays.length === 0 ? (
+                <div className="p-8 text-center text-xs text-slate-500 dark:text-slate-400 flex-1 flex items-center justify-center">
+                  No logins or driven trips recorded in the last 30 days.
+                </div>
+              ) : (
+                <div className="overflow-y-auto max-h-[280px]">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                        <th className="py-2.5 px-4">Date</th>
+                        <th className="py-2.5 px-4 text-right">Logins</th>
+                        <th className="py-2.5 px-4 text-right">KM</th>
+                        <th className="py-2.5 px-4 text-right">Trips</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs font-mono tabular-nums">
+                      {recentActivityDays.map((day) => (
+                        <tr
+                          key={day.date}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="py-2.5 px-4 text-slate-900 dark:text-white">
+                            {day.date}
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-slate-700 dark:text-slate-300">
+                            {day.logins ?? 0}
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-emerald-700 dark:text-emerald-400">
+                            {(day.kmDriven ?? 0).toFixed(2)}
+                          </td>
+                          <td className="py-2.5 px-4 text-right text-slate-700 dark:text-slate-300">
+                            {day.totalTrips}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </section>
           </div>
-
-          {/* Per-Driver 30-Day Summary Ledger Table */}
-          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
-              <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Clock className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-                <span>30-Day Driver Punctuality Breakdown</span>
-              </h2>
-              <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
-                {data.driverSummaries.length} drivers
-              </span>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                    <th className="py-3 px-4 whitespace-nowrap">Driver</th>
-                    <th className="py-3 px-4 whitespace-nowrap">Bus No.</th>
-                    <th className="py-3 px-4 whitespace-nowrap text-right">
-                      Trips (30d)
-                    </th>
-                    <th className="py-3 px-4 whitespace-nowrap text-right">
-                      On-Time
-                    </th>
-                    <th className="py-3 px-4 whitespace-nowrap text-right">
-                      Delayed
-                    </th>
-                    <th className="py-3 px-4 whitespace-nowrap text-right">
-                      Avg Delay
-                    </th>
-                    <th className="py-3 px-4 whitespace-nowrap text-right">
-                      Max Delay
-                    </th>
-                    <th className="py-3 px-4 whitespace-nowrap text-right">
-                      Punctuality
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                  {data.driverSummaries.map((drv) => {
-                    const isSelected = selectedDriverId === drv.driverId;
-                    return (
-                      <tr
-                        key={drv.driverId}
-                        onClick={() =>
-                          setSelectedDriverId((cur) =>
-                            cur === drv.driverId ? 'ALL' : drv.driverId
-                          )
-                        }
-                        className={`cursor-pointer transition-colors ${
-                          isSelected
-                            ? 'bg-blue-50/70 dark:bg-blue-950/30'
-                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'
-                        }`}
-                      >
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="font-semibold text-slate-900 dark:text-white">
-                            {drv.driverName}
-                          </div>
-                          <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
-                            {drv.driverId}
-                          </div>
-                        </td>
-                        <td className="py-3 px-4 font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                          {drv.busNo}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                          {drv.totalTrips}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
-                          {drv.onTimeTrips}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-amber-700 dark:text-amber-400">
-                          {drv.delayedTrips}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                          {drv.avgDelayMin.toFixed(1)} min
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                          {drv.maxDelayMin} min
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono font-bold tabular-nums whitespace-nowrap">
-                          <span
-                            className={
-                              drv.punctualityPct >= 90
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : drv.punctualityPct >= 75
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-red-600 dark:text-red-400'
-                            }
-                          >
-                            {drv.punctualityPct.toFixed(1)}%
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </section>
         </div>
       )}
     </div>

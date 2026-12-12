@@ -159,6 +159,22 @@ export interface Translations {
   viewOnLiveMap: string;
   gpsAccuracyLabel: string;
   lowNetworkNotice: string;
+  trackRouteBtn: string;
+  selectRouteToTrackHint: string;
+  endPointLabel: string;
+  callDriverBtn: string;
+  stoppedByAdminTitle: string;
+  backToAllDrivers: string;
+  allDriversDirectoryDesc: string;
+  viewDriverMetrics: string;
+  dailyLoginsLabel: string;
+  kmDrivenLabel: string;
+  waitingTimeLabel: string;
+  punctualityLabel: string;
+  over5MinStopsLabel: string;
+  delayedCountLabel: string;
+  puncturedCountLabel: string;
+  accidentsCountLabel: string;
   incidentLabels: Record<BusIncidentStatus, string>;
 }
 
@@ -339,6 +355,24 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     viewOnLiveMap: 'View on Live Map',
     gpsAccuracyLabel: 'GPS Accuracy',
     lowNetworkNotice: 'Low network — queuing & preserving recorded speed',
+    trackRouteBtn: 'Track Route',
+    selectRouteToTrackHint:
+      'Click "Track Route" in front of any bus to show its live location, bus route, and End Point on the map.',
+    endPointLabel: 'End Point',
+    callDriverBtn: 'Call Driver',
+    stoppedByAdminTitle: 'Stopped by Administrator',
+    backToAllDrivers: 'All Drivers',
+    allDriversDirectoryDesc:
+      'Select any driver below to inspect logins, distance driven, waiting time, punctuality, stops over 5 min, and incident counts.',
+    viewDriverMetrics: 'View Performance',
+    dailyLoginsLabel: 'Daily Logins',
+    kmDrivenLabel: 'KM Driven',
+    waitingTimeLabel: 'Waiting Time',
+    punctualityLabel: 'Punctuality',
+    over5MinStopsLabel: 'Waited > 5 Min',
+    delayedCountLabel: 'Delayed',
+    puncturedCountLabel: 'Punctured',
+    accidentsCountLabel: 'Accidents',
     incidentLabels: {
       Normal: 'Normal',
       Delayed: 'Delayed',
@@ -526,6 +560,24 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     viewOnLiveMap: 'ನೇರ ನಕ್ಷೆಯಲ್ಲಿ ನೋಡಿ',
     gpsAccuracyLabel: 'GPS ನಿಖರತೆ',
     lowNetworkNotice: 'ಕಡಿಮೆ ನೆಟ್‌ವರ್ಕ್ — ವೇಗವನ್ನು ಉಳಿಸಿ ಚಲನೆ ಮುಂದುವರಿದಿದೆ',
+    trackRouteBtn: 'ಮಾರ್ಗ ಟ್ರ್ಯಾಕ್ ಮಾಡಿ',
+    selectRouteToTrackHint:
+      'ನಕ್ಷೆಯಲ್ಲಿ ಬಸ್ ಸ್ಥಳ, ಮಾರ್ಗ ಮತ್ತು ಅಂತಿಮ ಸ್ಥಳವನ್ನು ನೋಡಲು ಬಸ್ ಮುಂದೆ ಇರುವ "ಮಾರ್ಗ ಟ್ರ್ಯಾಕ್ ಮಾಡಿ" ಬಟನ್ ಒತ್ತಿರಿ.',
+    endPointLabel: 'ಅಂತಿಮ ಸ್ಥಳ',
+    callDriverBtn: 'ಚಾಲಕರಿಗೆ ಕರೆ ಮಾಡಿ',
+    stoppedByAdminTitle: 'ಅಡ್ಮಿನ್ ಅವರಿಂದ ನಿಲ್ಲಿಸಲಾಗಿದೆ',
+    backToAllDrivers: 'ಎಲ್ಲಾ ಚಾಲಕರು',
+    allDriversDirectoryDesc:
+      'ದೈನಂದಿನ ಲಾಗಿನ್, ಚಾಲನೆ ಕಿ.ಮೀ, ಕಾಯುವ ಸಮಯ, ಸಮಯಪಾಲನೆ, 5 ನಿಮಿಷಕ್ಕಿಂತ ಹೆಚ್ಚು ನಿಲುಗಡೆ ಮತ್ತು ಘಟನೆಗಳ ಸಂಖ್ಯೆ ನೋಡಲು ಚಾಲಕರನ್ನು ಆಯ್ಕೆಮಾಡಿ.',
+    viewDriverMetrics: 'ವಿವರ ನೋಡಿ',
+    dailyLoginsLabel: 'ದೈನಂದಿನ ಲಾಗಿನ್‌ಗಳು',
+    kmDrivenLabel: 'ಚಲಿಸಿದ ಕಿ.ಮೀ (KM)',
+    waitingTimeLabel: 'ಕಾಯುವ ಸಮಯ',
+    punctualityLabel: 'ಸಮಯಪಾಲನೆ',
+    over5MinStopsLabel: '5 ನಿಮಿಷಕ್ಕಿಂತ ಹೆಚ್ಚು ನಿಂತಿದ್ದು',
+    delayedCountLabel: 'ವಿಳಂಬ (Delayed)',
+    puncturedCountLabel: 'ಪಂಕ್ಚರ್ (Punctured)',
+    accidentsCountLabel: 'ಅಪಘಾತ (Accidents)',
     incidentLabels: {
       Normal: 'ಸಾಮಾನ್ಯ',
       Delayed: 'ವಿಳಂಬ',

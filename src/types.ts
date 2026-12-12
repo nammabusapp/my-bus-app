@@ -83,6 +83,22 @@ export interface DriverPunctualityRecord {
   updatedAt: number;
 }
 
+export interface DriverDailyMetricsRecord {
+  id: string;
+  driverId: string;
+  driverName: string;
+  busNo: string;
+  date: string; // YYYY-MM-DD
+  loginCount: number;
+  kmDriven: number;
+  waitingMs: number;
+  over5MinStopsCount: number;
+  delayedCount: number;
+  puncturedCount: number;
+  accidentsCount: number;
+  updatedAt: number;
+}
+
 export interface DailyPunctualityPoint {
   date: string;
   totalTrips: number;
@@ -90,12 +106,36 @@ export interface DailyPunctualityPoint {
   delayedTrips: number;
   onTimePct: number;
   avgDelayMin: number;
+  logins?: number;
+  kmDriven?: number;
 }
 
 export interface DriverPerformanceSummary {
   driverId: string;
   driverName: string;
   busNo: string;
+  totalTrips: number;
+  onTimeTrips: number;
+  delayedTrips: number;
+  punctualityPct: number;
+  avgDelayMin: number;
+  maxDelayMin: number;
+  lastTripDate: string;
+}
+
+export interface DriverDetailedSummary {
+  driverId: string;
+  driverName: string;
+  busNo: string;
+  status: DriverRegistrationStatus;
+  dailyLoginsToday: number;
+  totalLogins30d: number;
+  kmDriven: number;
+  waitingMinutes: number;
+  over5MinStopsCount: number;
+  delayedCount: number;
+  puncturedCount: number;
+  accidentsCount: number;
   totalTrips: number;
   onTimeTrips: number;
   delayedTrips: number;
@@ -120,6 +160,7 @@ export interface PerformanceOverviewData {
   };
   dailySeries: DailyPunctualityPoint[];
   driverSummaries: DriverPerformanceSummary[];
+  drivers: DriverDetailedSummary[];
 }
 
 export type DriverRegistrationStatus = 'pending' | 'approved' | 'rejected';

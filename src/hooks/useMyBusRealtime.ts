@@ -33,6 +33,7 @@ export interface DriverLocationSendPayload {
   busStatus?: BusIncidentStatus;
   statusNote?: string;
   routeCoordinates?: [number, number][];
+  explicitStart?: boolean;
 }
 
 interface UseMyBusRealtimeOptions {
@@ -163,6 +164,18 @@ export function useMyBusRealtime({
           },
           body: JSON.stringify(queued),
         });
+        const data = (await res.json().catch(() => null)) as {
+          forceStopped?: boolean;
+          reason?: string;
+        } | null;
+        if (data?.forceStopped) {
+          pendingLocationRef.current = null;
+          onForceStoppedRef.current?.(
+            data.reason ||
+              'Your live location sharing was stopped by an administrator.'
+          );
+          return;
+        }
         if (res.ok) {
           pendingLocationRef.current = null;
         }
@@ -214,6 +227,13 @@ export function useMyBusRealtime({
             if (Array.isArray(msg.stoppedAlerts)) {
               setStoppedAlerts(msg.stoppedAlerts);
             }
+            if (
+              typeof msg.adminStopNotice === 'string' &&
+              msg.adminStopNotice.trim()
+            ) {
+              pendingLocationRef.current = null;
+              onForceStoppedRef.current?.(msg.adminStopNotice);
+            }
             setLoading(false);
           } else if (
             msg.type === 'timings:updated' &&
@@ -231,8 +251,9 @@ export function useMyBusRealtime({
               return [...prev, msg.bus];
             });
           } else if (msg.type === 'bus:removed' && msg.driverId) {
+            const removedNorm = String(msg.driverId).trim().toUpperCase();
             setLiveBuses((prev) =>
-              prev.filter((b) => b.driverId !== msg.driverId)
+              prev.filter((b) => b.driverId.trim().toUpperCase() !== removedNorm)
             );
           } else if (
             msg.type === 'admin:stopped_alerts' &&
@@ -257,8 +278,16 @@ export function useMyBusRealtime({
               tag: String(msg.tag || `mybus-approach-${msg.alert.driverId}`),
             });
           } else if (msg.type === 'driver:force_stopped') {
+            pendingLocationRef.current = null;
+            if (role === 'driver' && driverId) {
+              const norm = driverId.trim().toUpperCase();
+              setLiveBuses((prev) =>
+                prev.filter((b) => b.driverId.trim().toUpperCase() !== norm)
+              );
+            }
             onForceStoppedRef.current?.(
-              msg.reason || 'Live sharing was stopped by administrator.'
+              msg.reason ||
+                'Your live location sharing was stopped by an administrator.'
             );
           }
         } catch {
@@ -304,15 +333,17 @@ export function useMyBusRealtime({
                 ''
             );
             if (removedId) {
+              const removedNorm = removedId.trim().toUpperCase();
               setLiveBuses((prev) =>
-                prev.filter((b) => b.driverId !== removedId)
+                prev.filter((b) => b.driverId.trim().toUpperCase() !== removedNorm)
               );
               if (
                 role === 'driver' &&
                 driverId &&
-                removedId === driverId &&
+                removedNorm === driverId.trim().toUpperCase() &&
                 row.is_active === false
               ) {
+                pendingLocationRef.current = null;
                 onForceStoppedRef.current?.(
                   'Live location sharing ended via Supabase.'
                 );
@@ -399,6 +430,18 @@ export function useMyBusRealtime({
               },
               body: JSON.stringify(payload),
             });
+            const data = (await res.json().catch(() => null)) as {
+              forceStopped?: boolean;
+              reason?: string;
+            } | null;
+            if (data?.forceStopped) {
+              pendingLocationRef.current = null;
+              onForceStoppedRef.current?.(
+                data.reason ||
+                  'Your live location sharing was stopped by an administrator.'
+              );
+              return;
+            }
             if (res.ok) {
               pendingLocationRef.current = null;
               sent = true;

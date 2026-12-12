@@ -121,11 +121,34 @@ interface CompletedTour {
   lastCompletedAt: number;
 }
 
+interface DriverDailyMetricsRecord {
+  id: string;
+  driverId: string;
+  driverName: string;
+  busNo: string;
+  date: string;
+  loginCount: number;
+  kmDriven: number;
+  waitingMs: number;
+  over5MinStopsCount: number;
+  delayedCount: number;
+  puncturedCount: number;
+  accidentsCount: number;
+  updatedAt: number;
+}
+
+interface PendingStopNotice {
+  reason: string;
+  stoppedAt: number;
+}
+
 interface StoreData {
   timings: BusTiming[];
   drivers: DriverAccount[];
   punctualityLogs: DriverPunctualityRecord[];
   completedTours: CompletedTour[];
+  driverMetrics: DriverDailyMetricsRecord[];
+  pendingStopNotices: Record<string, PendingStopNotice>;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -380,6 +403,8 @@ function loadStore(): StoreData {
         drivers: [],
         punctualityLogs: [],
         completedTours: [],
+        driverMetrics: [],
+        pendingStopNotices: {},
       };
       fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
       return initial;
@@ -396,13 +421,31 @@ function loadStore(): StoreData {
     const completedTours = Array.isArray(parsed.completedTours)
       ? parsed.completedTours
       : [];
-    return { timings, drivers, punctualityLogs, completedTours };
+    const driverMetrics = Array.isArray(parsed.driverMetrics)
+      ? parsed.driverMetrics
+      : [];
+    const pendingStopNotices =
+      parsed.pendingStopNotices &&
+      typeof parsed.pendingStopNotices === 'object' &&
+      !Array.isArray(parsed.pendingStopNotices)
+        ? parsed.pendingStopNotices
+        : {};
+    return {
+      timings,
+      drivers,
+      punctualityLogs,
+      completedTours,
+      driverMetrics,
+      pendingStopNotices,
+    };
   } catch {
     return {
       timings: [],
       drivers: [],
       punctualityLogs: [],
       completedTours: [],
+      driverMetrics: [],
+      pendingStopNotices: {},
     };
   }
 }
@@ -1021,7 +1064,78 @@ async function bootstrap() {
     saveStore(store);
   }
 
+  let lastMetricsSaveAt = 0;
+
+  function getOrCreateTodayDriverMetrics(
+    driverId: string,
+    driverName: string,
+    busNo: string
+  ): DriverDailyMetricsRecord {
+    const idNorm = driverId.trim().toUpperCase();
+    const today = formatDateKey(new Date());
+    const key = `${idNorm}:${today}`;
+    let rec = store.driverMetrics.find((m) => m.id === key);
+    if (!rec) {
+      rec = {
+        id: key,
+        driverId: idNorm,
+        driverName,
+        busNo,
+        date: today,
+        loginCount: 0,
+        kmDriven: 0,
+        waitingMs: 0,
+        over5MinStopsCount: 0,
+        delayedCount: 0,
+        puncturedCount: 0,
+        accidentsCount: 0,
+        updatedAt: Date.now(),
+      };
+      store.driverMetrics.push(rec);
+      if (store.driverMetrics.length > 3000) {
+        store.driverMetrics = store.driverMetrics
+          .sort((a, b) => b.date.localeCompare(a.date))
+          .slice(0, 3000);
+      }
+    } else {
+      if (driverName) rec.driverName = driverName;
+      if (busNo) rec.busNo = busNo;
+    }
+    return rec;
+  }
+
+  function recordDriverLoginMetric(drv: DriverAccount) {
+    const rec = getOrCreateTodayDriverMetrics(drv.driverId, drv.name, drv.busNo);
+    rec.loginCount += 1;
+    rec.updatedAt = Date.now();
+    saveStore(store);
+  }
+
+  function recordDriverIncidentTransition(
+    driverId: string,
+    driverName: string,
+    busNo: string,
+    prevStatus: BusIncidentStatus | undefined,
+    nextStatus: BusIncidentStatus
+  ): boolean {
+    if (prevStatus === nextStatus) return false;
+    if (
+      nextStatus !== 'Delayed' &&
+      nextStatus !== 'Punctured' &&
+      nextStatus !== 'Accident'
+    ) {
+      return false;
+    }
+    const rec = getOrCreateTodayDriverMetrics(driverId, driverName, busNo);
+    if (nextStatus === 'Delayed') rec.delayedCount += 1;
+    else if (nextStatus === 'Punctured') rec.puncturedCount += 1;
+    else if (nextStatus === 'Accident') rec.accidentsCount += 1;
+    rec.updatedAt = Date.now();
+    return true;
+  }
+
   const STOPPED_ALERT_THRESHOLD_MS = 5 * 60 * 1000;
+  const adminStoppedLocks = new Map<string, number>();
   const stationaryAnchors = new Map<
     string,
     {
@@ -1030,6 +1144,8 @@ async function bootstrap() {
       stoppedSince: number;
       place?: string;
       lastGeocodeAt?: number;
+      countedOver5Min?: boolean;
+      lastWaitTickAt?: number;
     }
   >();
   const geocodePlaceCache = new Map<string, string>();
@@ -1340,8 +1456,12 @@ async function bootstrap() {
         lat: resolvedLat,
         lng: resolvedLng,
         stoppedSince: now,
+        countedOver5Min: false,
+        lastWaitTickAt: now,
       };
       stationaryAnchors.set(input.driverId, activeAnchor);
+    } else {
+      activeAnchor.lastWaitTickAt = now;
     }
 
     const cardinal = bearingToCardinal(resolvedHeading);
@@ -1370,6 +1490,73 @@ async function bootstrap() {
       sanitizeTimeHHMM(input.departureTime) ?? prev?.departureTime;
     const resolvedReachTime =
       sanitizeTimeHHMM(input.reachingTime) ?? prev?.reachingTime;
+
+    // Accumulate real operational metrics (KM driven, waiting time, >5min stops, incidents)
+    let metricsMustSaveNow = false;
+    let metricsDirty = false;
+    const metricsRec = getOrCreateTodayDriverMetrics(
+      input.driverId,
+      input.driverName,
+      input.busNo
+    );
+
+    if (prev) {
+      const gpsAccuracyOk =
+        (accuracyMeters === null || accuracyMeters <= 65) &&
+        (prev.accuracy === undefined || prev.accuracy === null || prev.accuracy <= 65);
+      if (gpsAccuracyOk) {
+        const movedMeters = haversineMeters(prev.lat, prev.lng, resolvedLat, resolvedLng);
+        const dtSec = (now - prev.updatedAt) / 1000;
+        const minMove = Math.max(12, (accuracyMeters ?? 15) * 0.5);
+        if (movedMeters >= minMove && dtSec >= 1) {
+          const impliedKmh = (movedMeters / dtSec) * 3.6;
+          if (impliedKmh <= 120) {
+            metricsRec.kmDriven =
+              Math.round((metricsRec.kmDriven + movedMeters / 1000) * 1000) / 1000;
+            metricsRec.updatedAt = now;
+            metricsDirty = true;
+          }
+        }
+      }
+      if (resolvedSpeedKmh < 4) {
+        const waitDeltaMs = Math.min(120_000, Math.max(0, now - prev.updatedAt));
+        if (waitDeltaMs > 0) {
+          metricsRec.waitingMs += waitDeltaMs;
+          metricsRec.updatedAt = now;
+          metricsDirty = true;
+        }
+      }
+    }
+
+    if (
+      resolvedSpeedKmh < 4 &&
+      now - activeAnchor.stoppedSince >= STOPPED_ALERT_THRESHOLD_MS &&
+      !activeAnchor.countedOver5Min
+    ) {
+      activeAnchor.countedOver5Min = true;
+      metricsRec.over5MinStopsCount += 1;
+      metricsRec.updatedAt = now;
+      metricsDirty = true;
+      metricsMustSaveNow = true;
+    }
+
+    if (
+      recordDriverIncidentTransition(
+        input.driverId,
+        input.driverName,
+        input.busNo,
+        prev?.busStatus,
+        resolvedStatus
+      )
+    ) {
+      metricsDirty = true;
+      metricsMustSaveNow = true;
+    }
+
+    if (metricsMustSaveNow || (metricsDirty && now - lastMetricsSaveAt >= 12_000)) {
+      lastMetricsSaveAt = now;
+      saveStore(store);
+    }
 
     const updated: LiveBus = {
       driverId: input.driverId,
@@ -1697,11 +1884,22 @@ async function bootstrap() {
     forcedByAdmin = false,
     recordTour = true
   ) {
-    const activeBus = liveBuses.get(driverId);
-    const existed = liveBuses.delete(driverId);
-    stationaryAnchors.delete(driverId);
+    const idNorm = driverId.trim().toUpperCase();
+    let liveKey = liveBuses.has(idNorm) ? idNorm : driverId;
+    if (!liveBuses.has(liveKey)) {
+      for (const k of liveBuses.keys()) {
+        if (k.trim().toUpperCase() === idNorm) {
+          liveKey = k;
+          break;
+        }
+      }
+    }
+    const activeBus = liveBuses.get(liveKey);
+    const existed = liveBuses.delete(liveKey);
+    stationaryAnchors.delete(liveKey);
+    stationaryAnchors.delete(idNorm);
     for (const alert of stopAlerts.values()) {
-      if (alert.driverId === driverId) {
+      if (alert.driverId.trim().toUpperCase() === idNorm) {
         alert.notified = false;
       }
     }
@@ -1709,25 +1907,38 @@ async function bootstrap() {
       if (recordTour && activeBus) {
         recordCompletedTourFromLiveBus(activeBus);
       }
-      void stopLiveBusInSupabase(driverId);
-      broadcast({ type: 'bus:removed', driverId });
+      void stopLiveBusInSupabase(liveKey);
+      broadcast({ type: 'bus:removed', driverId: liveKey });
       broadcastStats();
       broadcastStoppedAlertsToAdmins(true);
     }
     if (forcedByAdmin) {
+      const stopReason = 'Your live location sharing was stopped by an administrator.';
+      adminStoppedLocks.set(idNorm, Date.now());
+      let deliveredLiveWs = false;
       for (const c of clients) {
         if (
           c.ws.readyState === WebSocket.OPEN &&
           c.role === 'driver' &&
-          c.driverId === driverId
+          (c.driverId?.trim().toUpperCase() === idNorm ||
+            c.authenticatedDriverId?.trim().toUpperCase() === idNorm)
         ) {
+          deliveredLiveWs = true;
           c.ws.send(
             JSON.stringify({
               type: 'driver:force_stopped',
-              reason: 'Your live location sharing was stopped by an administrator.',
+              driverId: idNorm,
+              reason: stopReason,
             })
           );
         }
+      }
+      if (!deliveredLiveWs) {
+        store.pendingStopNotices[idNorm] = {
+          reason: stopReason,
+          stoppedAt: Date.now(),
+        };
+        saveStore(store);
       }
     }
     return existed;
@@ -1763,6 +1974,19 @@ async function bootstrap() {
     };
     clients.add(meta);
 
+    let adminStopNotice: string | undefined;
+    if (role === 'driver' && authenticatedDriverId) {
+      const pendingNotice = store.pendingStopNotices[authenticatedDriverId];
+      if (pendingNotice) {
+        adminStopNotice = pendingNotice.reason;
+        delete store.pendingStopNotices[authenticatedDriverId];
+        saveStore(store);
+      } else if (adminStoppedLocks.has(authenticatedDriverId)) {
+        adminStopNotice =
+          'Your live location sharing was stopped by an administrator.';
+      }
+    }
+
     ws.send(
       JSON.stringify({
         type: 'init',
@@ -1770,6 +1994,7 @@ async function bootstrap() {
         liveBuses: Array.from(liveBuses.values()),
         stats: getStats(),
         stoppedAlerts: role === 'admin' ? getActiveStoppedAlerts() : undefined,
+        adminStopNotice,
       })
     );
     broadcastStats();
@@ -1800,6 +2025,21 @@ async function bootstrap() {
             isApprovedDriver(reqId)
           ) {
             meta.driverId = reqId;
+            if (p.explicitStart === true) {
+              adminStoppedLocks.delete(reqId);
+            } else if (adminStoppedLocks.has(reqId)) {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'driver:force_stopped',
+                    driverId: reqId,
+                    reason:
+                      'Your live location sharing was stopped by an administrator.',
+                  })
+                );
+              }
+              return;
+            }
             upsertLiveBusLocation({
               driverId: reqId,
               driverName: String(p.driverName || 'Driver'),
@@ -1835,11 +2075,12 @@ async function bootstrap() {
               ? liveBuses.get(reqId)
               : undefined;
           if (existing) {
+            const nextStatus = p.busStatus
+              ? normalizeIncidentStatus(p.busStatus)
+              : existing.busStatus;
             const updated: LiveBus = {
               ...existing,
-              busStatus: p.busStatus
-                ? normalizeIncidentStatus(p.busStatus)
-                : existing.busStatus,
+              busStatus: nextStatus,
               statusNote:
                 typeof p.statusNote === 'string'
                   ? p.statusNote
@@ -1850,6 +2091,17 @@ async function bootstrap() {
                 sanitizeTimeHHMM(p.reachingTime) ?? existing.reachingTime,
               updatedAt: Date.now(),
             };
+            if (
+              recordDriverIncidentTransition(
+                updated.driverId,
+                updated.driverName,
+                updated.busNo,
+                existing.busStatus,
+                nextStatus
+              )
+            ) {
+              saveStore(store);
+            }
             liveBuses.set(existing.driverId, updated);
             ensureBusTimingForDriverTour({
               busNo: updated.busNo,
@@ -1869,6 +2121,7 @@ async function bootstrap() {
         if (msg.type === 'driver:stop' && msg.driverId) {
           const reqId = String(msg.driverId).trim().toUpperCase();
           if (meta.authenticatedDriverId === reqId) {
+            adminStoppedLocks.delete(reqId);
             removeLiveBus(reqId, false);
           }
         }
@@ -2046,11 +2299,22 @@ async function bootstrap() {
       return;
     }
 
+    recordDriverLoginMetric(found);
+
     const token = signToken({ role: 'driver', driverId: found.driverId });
     const activeLiveBus = liveBuses.get(found.driverId) ?? null;
     const completedTours = store.completedTours
       .filter((t) => t.driverId.toUpperCase() === found.driverId.toUpperCase())
       .sort((a, b) => b.lastCompletedAt - a.lastCompletedAt);
+
+    const idUpper = found.driverId.trim().toUpperCase();
+    const pendingStop = store.pendingStopNotices[idUpper];
+    let adminStopNotice: string | undefined;
+    if (pendingStop) {
+      adminStopNotice = pendingStop.reason;
+      delete store.pendingStopNotices[idUpper];
+      saveStore(store);
+    }
 
     res.json({
       token,
@@ -2064,6 +2328,7 @@ async function bootstrap() {
       },
       activeLiveBus,
       completedTours,
+      adminStopNotice,
     });
   });
 
@@ -2183,11 +2448,23 @@ async function bootstrap() {
       statusNote,
       routeCoordinates,
       action,
+      explicitStart,
     } = req.body || {};
 
     if (action === 'stop') {
+      adminStoppedLocks.delete(authedDriverId);
       removeLiveBus(authedDriverId, false);
       res.json({ ok: true, stopped: true });
+      return;
+    }
+    if (explicitStart === true) {
+      adminStoppedLocks.delete(authedDriverId);
+    } else if (adminStoppedLocks.has(authedDriverId)) {
+      res.json({
+        ok: false,
+        forceStopped: true,
+        reason: 'Your live location sharing was stopped by an administrator.',
+      });
       return;
     }
     if (typeof lat !== 'number' || typeof lng !== 'number') {
@@ -2240,11 +2517,12 @@ async function bootstrap() {
       res.json({ ok: true, updated: false });
       return;
     }
+    const nextStatus = busStatus
+      ? normalizeIncidentStatus(busStatus)
+      : existing.busStatus;
     const updated: LiveBus = {
       ...existing,
-      busStatus: busStatus
-        ? normalizeIncidentStatus(busStatus)
-        : existing.busStatus,
+      busStatus: nextStatus,
       statusNote:
         typeof statusNote === 'string' ? statusNote : existing.statusNote,
       departureTime:
@@ -2253,6 +2531,17 @@ async function bootstrap() {
         sanitizeTimeHHMM(reachingTime) ?? existing.reachingTime,
       updatedAt: Date.now(),
     };
+    if (
+      recordDriverIncidentTransition(
+        updated.driverId,
+        updated.driverName,
+        updated.busNo,
+        existing.busStatus,
+        nextStatus
+      )
+    ) {
+      saveStore(store);
+    }
     liveBuses.set(existing.driverId, updated);
     ensureBusTimingForDriverTour({
       busNo: updated.busNo,
@@ -2416,6 +2705,11 @@ async function bootstrap() {
     store.completedTours = store.completedTours.filter(
       (tour) => tour.driverId.toUpperCase() !== idNorm
     );
+    store.driverMetrics = store.driverMetrics.filter(
+      (m) => m.driverId.toUpperCase() !== idNorm
+    );
+    delete store.pendingStopNotices[idNorm];
+    adminStoppedLocks.delete(idNorm);
     saveStore(store);
 
     removeLiveBus(removedDriver.driverId, true, false);
@@ -2489,6 +2783,7 @@ async function bootstrap() {
         : undefined;
 
     const nowMs = Date.now();
+    const todayKey = formatDateKey(new Date(nowMs));
     const msPerDay = 86_400_000;
     const dateKeys: string[] = [];
     for (let offset = days - 1; offset >= 0; offset--) {
@@ -2498,57 +2793,148 @@ async function bootstrap() {
     const windowLogs = store.punctualityLogs.filter((log) =>
       dateSet.has(log.date)
     );
+    const windowMetrics = store.driverMetrics.filter((m) =>
+      dateSet.has(m.date)
+    );
 
-    // Build per-driver summaries across all drivers in the window
-    const driverMap = new Map<
-      string,
-      {
-        driverId: string;
-        driverName: string;
-        busNo: string;
-        totalTrips: number;
-        onTimeTrips: number;
-        delayedTrips: number;
-        delaySum: number;
-        maxDelayMin: number;
-        lastTripDate: string;
-      }
-    >();
+    interface DriverAggregate {
+      driverId: string;
+      driverName: string;
+      busNo: string;
+      status: DriverRegistrationStatus;
+      dailyLoginsToday: number;
+      totalLogins30d: number;
+      kmDriven: number;
+      waitingMs: number;
+      over5MinStopsCount: number;
+      delayedCount: number;
+      puncturedCount: number;
+      accidentsCount: number;
+      totalTrips: number;
+      onTimeTrips: number;
+      delayedTrips: number;
+      delaySum: number;
+      maxDelayMin: number;
+      lastTripDate: string;
+    }
+
+    const driverMap = new Map<string, DriverAggregate>();
+
+    // Always seed from all registered drivers so Performance Overview shows the full directory
+    for (const reg of store.drivers) {
+      const id = reg.driverId.trim().toUpperCase();
+      driverMap.set(id, {
+        driverId: id,
+        driverName: reg.name,
+        busNo: reg.busNo,
+        status: reg.status,
+        dailyLoginsToday: 0,
+        totalLogins30d: 0,
+        kmDriven: 0,
+        waitingMs: 0,
+        over5MinStopsCount: 0,
+        delayedCount: 0,
+        puncturedCount: 0,
+        accidentsCount: 0,
+        totalTrips: 0,
+        onTimeTrips: 0,
+        delayedTrips: 0,
+        delaySum: 0,
+        maxDelayMin: 0,
+        lastTripDate: '',
+      });
+    }
 
     for (const log of windowLogs) {
-      const id = log.driverId.toUpperCase();
-      const existing = driverMap.get(id);
-      if (!existing) {
-        driverMap.set(id, {
+      const id = log.driverId.trim().toUpperCase();
+      let entry = driverMap.get(id);
+      if (!entry) {
+        entry = {
           driverId: id,
           driverName: log.driverName,
           busNo: log.busNo,
-          totalTrips: 1,
-          onTimeTrips: log.onTime ? 1 : 0,
-          delayedTrips: log.onTime ? 0 : 1,
-          delaySum: log.delayMinutes,
-          maxDelayMin: log.delayMinutes,
-          lastTripDate: log.date,
-        });
-      } else {
-        existing.totalTrips += 1;
-        if (log.onTime) existing.onTimeTrips += 1;
-        else existing.delayedTrips += 1;
-        existing.delaySum += log.delayMinutes;
-        if (log.delayMinutes > existing.maxDelayMin) {
-          existing.maxDelayMin = log.delayMinutes;
-        }
-        if (log.date > existing.lastTripDate) {
-          existing.lastTripDate = log.date;
-        }
+          status: 'approved',
+          dailyLoginsToday: 0,
+          totalLogins30d: 0,
+          kmDriven: 0,
+          waitingMs: 0,
+          over5MinStopsCount: 0,
+          delayedCount: 0,
+          puncturedCount: 0,
+          accidentsCount: 0,
+          totalTrips: 0,
+          onTimeTrips: 0,
+          delayedTrips: 0,
+          delaySum: 0,
+          maxDelayMin: 0,
+          lastTripDate: '',
+        };
+        driverMap.set(id, entry);
+      }
+      entry.totalTrips += 1;
+      if (log.onTime) entry.onTimeTrips += 1;
+      else entry.delayedTrips += 1;
+      entry.delaySum += log.delayMinutes;
+      if (log.delayMinutes > entry.maxDelayMin) {
+        entry.maxDelayMin = log.delayMinutes;
+      }
+      if (log.date > entry.lastTripDate) {
+        entry.lastTripDate = log.date;
       }
     }
 
-    const driverSummaries = Array.from(driverMap.values())
+    for (const m of windowMetrics) {
+      const id = m.driverId.trim().toUpperCase();
+      let entry = driverMap.get(id);
+      if (!entry) {
+        entry = {
+          driverId: id,
+          driverName: m.driverName,
+          busNo: m.busNo,
+          status: 'approved',
+          dailyLoginsToday: 0,
+          totalLogins30d: 0,
+          kmDriven: 0,
+          waitingMs: 0,
+          over5MinStopsCount: 0,
+          delayedCount: 0,
+          puncturedCount: 0,
+          accidentsCount: 0,
+          totalTrips: 0,
+          onTimeTrips: 0,
+          delayedTrips: 0,
+          delaySum: 0,
+          maxDelayMin: 0,
+          lastTripDate: '',
+        };
+        driverMap.set(id, entry);
+      }
+      if (m.date === todayKey) {
+        entry.dailyLoginsToday += m.loginCount;
+      }
+      entry.totalLogins30d += m.loginCount;
+      entry.kmDriven += m.kmDriven;
+      entry.waitingMs += m.waitingMs;
+      entry.over5MinStopsCount += m.over5MinStopsCount;
+      entry.delayedCount += m.delayedCount;
+      entry.puncturedCount += m.puncturedCount;
+      entry.accidentsCount += m.accidentsCount;
+    }
+
+    const driversDetailed = Array.from(driverMap.values())
       .map((d) => ({
         driverId: d.driverId,
         driverName: d.driverName,
         busNo: d.busNo,
+        status: d.status,
+        dailyLoginsToday: d.dailyLoginsToday,
+        totalLogins30d: d.totalLogins30d,
+        kmDriven: Math.round(d.kmDriven * 100) / 100,
+        waitingMinutes: Math.round(d.waitingMs / 60000),
+        over5MinStopsCount: d.over5MinStopsCount,
+        delayedCount: d.delayedCount,
+        puncturedCount: d.puncturedCount,
+        accidentsCount: d.accidentsCount,
         totalTrips: d.totalTrips,
         onTimeTrips: d.onTimeTrips,
         delayedTrips: d.delayedTrips,
@@ -2563,6 +2949,10 @@ async function bootstrap() {
         maxDelayMin: d.maxDelayMin,
         lastTripDate: d.lastTripDate,
       }))
+      .sort((a, b) => a.driverId.localeCompare(b.driverId));
+
+    const driverSummaries = driversDetailed
+      .filter((d) => d.totalTrips > 0)
       .sort((a, b) => b.punctualityPct - a.punctualityPct);
 
     const scopedLogs = filterDriverId
@@ -2571,12 +2961,32 @@ async function bootstrap() {
         )
       : windowLogs;
 
+    const scopedMetrics = filterDriverId
+      ? windowMetrics.filter(
+          (m) => m.driverId.toUpperCase() === filterDriverId
+        )
+      : windowMetrics;
+
     const dailyMap = new Map<
       string,
-      { total: number; onTime: number; delayed: number; delaySum: number }
+      {
+        total: number;
+        onTime: number;
+        delayed: number;
+        delaySum: number;
+        logins: number;
+        kmDriven: number;
+      }
     >();
     for (const dateKey of dateKeys) {
-      dailyMap.set(dateKey, { total: 0, onTime: 0, delayed: 0, delaySum: 0 });
+      dailyMap.set(dateKey, {
+        total: 0,
+        onTime: 0,
+        delayed: 0,
+        delaySum: 0,
+        logins: 0,
+        kmDriven: 0,
+      });
     }
     for (const log of scopedLogs) {
       const bucket = dailyMap.get(log.date);
@@ -2585,6 +2995,12 @@ async function bootstrap() {
       if (log.onTime) bucket.onTime += 1;
       else bucket.delayed += 1;
       bucket.delaySum += log.delayMinutes;
+    }
+    for (const m of scopedMetrics) {
+      const bucket = dailyMap.get(m.date);
+      if (!bucket) continue;
+      bucket.logins += m.loginCount;
+      bucket.kmDriven += m.kmDriven;
     }
 
     const dailySeries = dateKeys.map((date) => {
@@ -2598,6 +3014,8 @@ async function bootstrap() {
           b.total > 0 ? Math.round((b.onTime / b.total) * 1000) / 10 : 0,
         avgDelayMin:
           b.total > 0 ? Math.round((b.delaySum / b.total) * 10) / 10 : 0,
+        logins: b.logins,
+        kmDriven: Math.round(b.kmDriven * 100) / 100,
       };
     });
 
@@ -2626,6 +3044,7 @@ async function bootstrap() {
       },
       dailySeries,
       driverSummaries,
+      drivers: driversDetailed,
     });
   });
 
@@ -2891,7 +3310,7 @@ export class ErrorOverlay extends HTMLElement {
           continue;
         }
 
-        // Check if genuinely stationary for >= 5 minutes
+        // Check if genuinely stationary for >= 5 minutes & record waiting/over5min metrics
         if (bus.speedKmh < 4) {
           let anchor = stationaryAnchors.get(driverId);
           if (!anchor) {
@@ -2899,23 +3318,58 @@ export class ErrorOverlay extends HTMLElement {
               lat: bus.lat,
               lng: bus.lng,
               stoppedSince: lastRealGps,
+              countedOver5Min: false,
+              lastWaitTickAt: now,
             };
             stationaryAnchors.set(driverId, anchor);
           }
+
+          let metricsChanged = false;
+          if (now - bus.updatedAt >= 8000) {
+            const tickBase = anchor.lastWaitTickAt ?? bus.updatedAt;
+            const waitDeltaMs = Math.min(12_000, Math.max(0, now - tickBase));
+            if (waitDeltaMs > 0) {
+              const rec = getOrCreateTodayDriverMetrics(
+                bus.driverId,
+                bus.driverName,
+                bus.busNo
+              );
+              rec.waitingMs += waitDeltaMs;
+              rec.updatedAt = now;
+              metricsChanged = true;
+            }
+            anchor.lastWaitTickAt = now;
+          }
+
           const stoppedMs = now - anchor.stoppedSince;
-          if (
-            stoppedMs >= STOPPED_ALERT_THRESHOLD_MS &&
-            (!anchor.place || now - (anchor.lastGeocodeAt ?? 0) > 120000)
-          ) {
-            anchor.lastGeocodeAt = now;
-            anchor.place = await resolvePlaceNameServer(bus.lat, bus.lng);
-            const updatedBus: LiveBus = {
-              ...bus,
-              stoppedSince: anchor.stoppedSince,
-              stoppedPlace: anchor.place,
-            };
-            liveBuses.set(driverId, updatedBus);
-            broadcast({ type: 'bus:update', bus: updatedBus });
+          if (stoppedMs >= STOPPED_ALERT_THRESHOLD_MS) {
+            if (!anchor.countedOver5Min) {
+              anchor.countedOver5Min = true;
+              const rec = getOrCreateTodayDriverMetrics(
+                bus.driverId,
+                bus.driverName,
+                bus.busNo
+              );
+              rec.over5MinStopsCount += 1;
+              rec.updatedAt = now;
+              metricsChanged = true;
+            }
+            if (!anchor.place || now - (anchor.lastGeocodeAt ?? 0) > 120000) {
+              anchor.lastGeocodeAt = now;
+              anchor.place = await resolvePlaceNameServer(bus.lat, bus.lng);
+              const updatedBus: LiveBus = {
+                ...bus,
+                stoppedSince: anchor.stoppedSince,
+                stoppedPlace: anchor.place,
+              };
+              liveBuses.set(driverId, updatedBus);
+              broadcast({ type: 'bus:update', bus: updatedBus });
+            }
+          }
+
+          if (metricsChanged && now - lastMetricsSaveAt >= 12_000) {
+            lastMetricsSaveAt = now;
+            saveStore(store);
           }
         }
       }
