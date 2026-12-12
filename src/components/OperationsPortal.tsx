@@ -2463,7 +2463,7 @@ export function OperationsPortal({
                         </label>
                         <input
                           type="text"
-                          list="mybus-ops-kannada-stops"
+                          autoComplete="off"
                           value={startPoint}
                           onChange={(e) =>
                             setStartPoint(applyKannadaInput(e.target.value))
@@ -2478,7 +2478,7 @@ export function OperationsPortal({
                         </label>
                         <input
                           type="text"
-                          list="mybus-ops-kannada-stops"
+                          autoComplete="off"
                           value={endPoint}
                           onChange={(e) =>
                             setEndPoint(applyKannadaInput(e.target.value))
@@ -2528,7 +2528,7 @@ export function OperationsPortal({
                                     stopInputRefs.current[idx] = el;
                                   }}
                                   type="text"
-                                  list="mybus-ops-kannada-stops"
+                                  autoComplete="off"
                                   value={stop}
                                   onChange={(e) => {
                                     const val = applyKannadaInput(
