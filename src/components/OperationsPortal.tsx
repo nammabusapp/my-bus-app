@@ -17,15 +17,16 @@ import {
   LogOut,
   MapPin,
   Navigation,
+  Phone,
   Plus,
   Radio,
   RotateCcw,
+  Search,
   ShieldCheck,
   Square,
   Trash2,
   UserCheck,
   UserPlus,
-  Users,
   UserX,
   X,
 } from 'lucide-react';
@@ -41,9 +42,15 @@ import {
   DriverRecord,
   LiveBus,
   OpsMode,
+  StoppedBusAlert,
   ThemeMode,
 } from '../types';
-import { haversineDistanceKm } from '../utils/geo';
+import {
+  calculateBearing,
+  fetchRoadRoutePolyline,
+  geocodePlace,
+  haversineDistanceKm,
+} from '../utils/geo';
 import { transliterateToKannada } from '../utils/kannada';
 import { LanguageToggle } from './LanguageToggle';
 import { LiveTransitMap } from './LiveTransitMap';
@@ -231,6 +238,7 @@ export function OperationsPortal({
   const [pinInput, setPinInput] = useState('');
   const [nameInput, setNameInput] = useState('');
   const [busNoInput, setBusNoInput] = useState('');
+  const [phoneInput, setPhoneInput] = useState('');
   const [licenseNumberInput, setLicenseNumberInput] = useState('');
   const [licenseImageData, setLicenseImageData] = useState('');
   const [licenseUploadError, setLicenseUploadError] = useState<string | null>(null);
@@ -295,9 +303,18 @@ export function OperationsPortal({
   const [adminActionMsg, setAdminActionMsg] = useState<string | null>(null);
   const [driversList, setDriversList] = useState<DriverRecord[]>([]);
   const [driversLoading, setDriversLoading] = useState(false);
-  const [driverFilter, setDriverFilter] = useState<
-    'all' | 'approved' | 'pending' | 'rejected'
-  >('all');
+  const [driverSearchInput, setDriverSearchInput] = useState('');
+  const [appliedDriverSearch, setAppliedDriverSearch] = useState('');
+  const [liveBusSearchInput, setLiveBusSearchInput] = useState('');
+  const [appliedLiveBusSearch, setAppliedLiveBusSearch] = useState('');
+  const [timingSearchInput, setTimingSearchInput] = useState('');
+  const [appliedTimingSearch, setAppliedTimingSearch] = useState('');
+  const [dismissedStoppedKeys, setDismissedStoppedKeys] = useState<
+    Record<string, boolean>
+  >({});
+  const [selectedStoppedAlert, setSelectedStoppedAlert] =
+    useState<StoppedBusAlert | null>(null);
+  const [liveClockTick, setLiveClockTick] = useState(() => Date.now());
   const [previewLicenseDriver, setPreviewLicenseDriver] =
     useState<DriverRecord | null>(null);
   const [reviewingDriverId, setReviewingDriverId] = useState<string | null>(null);
@@ -311,6 +328,18 @@ export function OperationsPortal({
   const lastGpsFixRef = useRef<{ lat: number; lng: number; time: number } | null>(
     null
   );
+  const lastAccurateFixRef = useRef<{ accuracy: number; time: number } | null>(
+    null
+  );
+  const lastRealFixAtRef = useRef<number>(0);
+  const lastStationaryCheckRef = useRef<{
+    lat: number;
+    lng: number;
+    time: number;
+  } | null>(null);
+  const routePolylineRef = useRef<[number, number][]>([]);
+  const routePolylineKeyRef = useRef<string>('');
+  const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
   const justStoppedUntilRef = useRef<number>(0);
   const hydratedDriverKeyRef = useRef<string | null>(null);
   const livePayloadRef = useRef({
@@ -337,6 +366,10 @@ export function OperationsPortal({
       navigator.geolocation.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
     }
+    if (wakeLockRef.current?.release) {
+      void wakeLockRef.current.release().catch(() => {});
+      wakeLockRef.current = null;
+    }
     setGpsWatching(false);
   }, []);
 
@@ -349,12 +382,64 @@ export function OperationsPortal({
     [stopGpsWatch]
   );
 
+  const clearDriverLocalStorage = useCallback((targetDriverId?: string) => {
+    const targetNorm = targetDriverId ? targetDriverId.trim().toUpperCase() : '';
+    try {
+      if (targetNorm) {
+        const keysToRemove: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (
+            k &&
+            k.toUpperCase() === `MYBUS_DRIVER_SCHEDULE_${targetNorm}`
+          ) {
+            keysToRemove.push(k);
+          }
+        }
+        keysToRemove.forEach((k) => localStorage.removeItem(k));
+
+        const rawProfile =
+          localStorage.getItem('mybus_driver_profile') ||
+          sessionStorage.getItem('mybus_driver_profile');
+        if (rawProfile) {
+          try {
+            const parsed = JSON.parse(rawProfile) as { driverId?: string };
+            if (
+              typeof parsed.driverId === 'string' &&
+              parsed.driverId.trim().toUpperCase() === targetNorm
+            ) {
+              localStorage.removeItem('mybus_driver_token');
+              localStorage.removeItem('mybus_driver_profile');
+              sessionStorage.removeItem('mybus_driver_profile');
+            }
+          } catch {
+            // Ignore malformed profile JSON
+          }
+        }
+      } else {
+        localStorage.removeItem('mybus_driver_token');
+        localStorage.removeItem('mybus_driver_profile');
+        sessionStorage.removeItem('mybus_driver_profile');
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
+
   const handleAdminLogout = useCallback(() => {
     sessionStorage.removeItem('mybus_admin_token');
     sessionStorage.removeItem('mybus_admin_email');
     setAdminToken(null);
     setAdminEmail('');
     setDriversList([]);
+    setDriverSearchInput('');
+    setAppliedDriverSearch('');
+    setLiveBusSearchInput('');
+    setAppliedLiveBusSearch('');
+    setTimingSearchInput('');
+    setAppliedTimingSearch('');
+    setSelectedStoppedAlert(null);
+    setDismissedStoppedKeys({});
     setAdminSubView('dashboard');
   }, []);
 
@@ -393,9 +478,10 @@ export function OperationsPortal({
         if (Array.isArray(data.tours)) {
           setCompletedTours(data.tours);
         }
-      } else if (res.status === 401 || res.status === 403) {
-        localStorage.removeItem('mybus_driver_token');
-        localStorage.removeItem('mybus_driver_profile');
+      } else if (res.status === 401 || res.status === 403 || res.status === 404) {
+        clearDriverLocalStorage(driver?.driverId);
+        stopGpsWatch();
+        setIsSharing(false);
         setDriverToken(null);
         setDriver(null);
         setDriverStep('login');
@@ -403,12 +489,12 @@ export function OperationsPortal({
     } catch {
       // Handled gracefully
     }
-  }, [driverToken]);
+  }, [driverToken, driver?.driverId, clearDriverLocalStorage, stopGpsWatch]);
 
   const {
     timings,
     liveBuses,
-    stats,
+    stoppedAlerts,
     sendDriverLocation,
     sendDriverStatus,
     sendDriverStop,
@@ -417,8 +503,24 @@ export function OperationsPortal({
     role: mode === 'driver' ? 'driver' : 'admin',
     driverId: driver?.driverId,
     driverToken,
+    adminToken: mode === 'admin' ? adminToken : null,
     onForceStopped: handleForceStopped,
-    onDriversUpdated: () => {
+    onDriversUpdated: (removedDriverId) => {
+      if (removedDriverId) {
+        clearDriverLocalStorage(removedDriverId);
+        if (
+          driver &&
+          driver.driverId.trim().toUpperCase() ===
+            removedDriverId.trim().toUpperCase()
+        ) {
+          stopGpsWatch();
+          setIsSharing(false);
+          setDriverToken(null);
+          setDriver(null);
+          setCompletedTours([]);
+          setDriverStep('login');
+        }
+      }
       if (adminToken) {
         void fetchAdminDrivers();
       }
@@ -429,6 +531,15 @@ export function OperationsPortal({
       }
     },
   });
+
+  useEffect(() => {
+    if (!adminToken || stoppedAlerts.length === 0) return;
+    setLiveClockTick(Date.now());
+    const id = window.setInterval(() => {
+      setLiveClockTick(Date.now());
+    }, 30000);
+    return () => window.clearInterval(id);
+  }, [adminToken, stoppedAlerts.length]);
 
   useEffect(() => {
     if (adminToken) {
@@ -444,73 +555,161 @@ export function OperationsPortal({
     }
   }, [driverToken, fetchDriverTours]);
 
+  const handleIncomingGpsPosition = useCallback(
+    (pos: GeolocationPosition, activeDriver: DriverProfile) => {
+      const now = Date.now();
+      const accuracy =
+        typeof pos.coords.accuracy === 'number' &&
+        Number.isFinite(pos.coords.accuracy)
+          ? pos.coords.accuracy
+          : null;
+
+      // Filter coarse IP/cell-tower jumps if we recently got a real GPS fix
+      if (
+        accuracy !== null &&
+        accuracy > 120 &&
+        lastAccurateFixRef.current &&
+        now - lastAccurateFixRef.current.time < 25000
+      ) {
+        return;
+      }
+      if (accuracy !== null && accuracy <= 50) {
+        lastAccurateFixRef.current = { accuracy, time: now };
+      }
+
+      let speedMs = resolveGpsSpeedMs(pos, lastGpsFixRef.current);
+      const prevFix = lastGpsFixRef.current;
+
+      // Track whether GPS coordinates themselves confirm stationary position (>= 10s within 12m)
+      if (!lastStationaryCheckRef.current) {
+        lastStationaryCheckRef.current = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          time: now,
+        };
+      } else {
+        const anchorDistM =
+          haversineDistanceKm(
+            lastStationaryCheckRef.current.lat,
+            lastStationaryCheckRef.current.lng,
+            pos.coords.latitude,
+            pos.coords.longitude
+          ) * 1000;
+        if (anchorDistM >= 12 || speedMs * 3.6 >= 4) {
+          lastStationaryCheckRef.current = {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            time: now,
+          };
+        } else if (now - lastStationaryCheckRef.current.time >= 10000) {
+          speedMs = 0;
+        }
+      }
+
+      let heading: number | null =
+        typeof pos.coords.heading === 'number' &&
+        Number.isFinite(pos.coords.heading) &&
+        !Number.isNaN(pos.coords.heading)
+          ? pos.coords.heading
+          : null;
+      if (heading === null && prevFix && (accuracy === null || accuracy <= 65)) {
+        const movedMeters =
+          haversineDistanceKm(
+            prevFix.lat,
+            prevFix.lng,
+            pos.coords.latitude,
+            pos.coords.longitude
+          ) * 1000;
+        if (movedMeters >= 8) {
+          heading = calculateBearing(
+            prevFix.lat,
+            prevFix.lng,
+            pos.coords.latitude,
+            pos.coords.longitude
+          );
+        }
+      }
+
+      if (accuracy === null || accuracy <= 90 || !lastGpsFixRef.current) {
+        lastGpsFixRef.current = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          time: now,
+        };
+      }
+      lastRealFixAtRef.current = now;
+
+      const coords = {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+        heading,
+        speedMs,
+        accuracy,
+        recordedAt: now,
+      };
+      setCurrentCoords(coords);
+
+      if (
+        livePayloadRef.current.startPoint.trim() &&
+        livePayloadRef.current.endPoint.trim()
+      ) {
+        void sendDriverLocation({
+          driverId: activeDriver.driverId,
+          driverName: activeDriver.name,
+          busNo: activeDriver.busNo,
+          startPoint: livePayloadRef.current.startPoint.trim(),
+          endPoint: livePayloadRef.current.endPoint.trim(),
+          routeStops: livePayloadRef.current.routeStops
+            .map((s) => s.trim())
+            .filter(Boolean),
+          departureTime: livePayloadRef.current.driverDepartureTime,
+          reachingTime: livePayloadRef.current.driverReachingTime,
+          lat: coords.lat,
+          lng: coords.lng,
+          heading: coords.heading,
+          speedMs: coords.speedMs,
+          accuracy: coords.accuracy,
+          busStatus: livePayloadRef.current.busStatus,
+          statusNote: livePayloadRef.current.statusNote.trim(),
+          routeCoordinates:
+            routePolylineRef.current.length >= 2
+              ? routePolylineRef.current
+              : undefined,
+        });
+      }
+    },
+    [sendDriverLocation]
+  );
+
   const startGpsWatchForDriver = useCallback(
     (activeDriver: DriverProfile) => {
       if (!navigator.geolocation) return;
       stopGpsWatch();
       setGpsWatching(true);
+
+      if (
+        typeof navigator !== 'undefined' &&
+        'wakeLock' in navigator &&
+        (navigator as unknown as { wakeLock?: { request?: (t: string) => Promise<{ release?: () => Promise<void> }> } }).wakeLock?.request
+      ) {
+        void (navigator as unknown as { wakeLock: { request: (t: string) => Promise<{ release?: () => Promise<void> }> } }).wakeLock
+          .request('screen')
+          .then((sentinel) => {
+            wakeLockRef.current = sentinel;
+          })
+          .catch(() => {});
+      }
+
       watchIdRef.current = navigator.geolocation.watchPosition(
-        (pos) => {
-          const now = Date.now();
-          const accuracy =
-            typeof pos.coords.accuracy === 'number' &&
-            Number.isFinite(pos.coords.accuracy)
-              ? pos.coords.accuracy
-              : null;
-          const speedMs = resolveGpsSpeedMs(pos, lastGpsFixRef.current);
-          if (accuracy === null || accuracy <= 100 || !lastGpsFixRef.current) {
-            lastGpsFixRef.current = {
-              lat: pos.coords.latitude,
-              lng: pos.coords.longitude,
-              time: now,
-            };
-          }
-          const coords = {
-            lat: pos.coords.latitude,
-            lng: pos.coords.longitude,
-            heading:
-              typeof pos.coords.heading === 'number' &&
-              !Number.isNaN(pos.coords.heading)
-                ? pos.coords.heading
-                : null,
-            speedMs,
-            accuracy,
-            recordedAt: now,
-          };
-          setCurrentCoords(coords);
-          if (
-            livePayloadRef.current.startPoint.trim() &&
-            livePayloadRef.current.endPoint.trim()
-          ) {
-            void sendDriverLocation({
-              driverId: activeDriver.driverId,
-              driverName: activeDriver.name,
-              busNo: activeDriver.busNo,
-              startPoint: livePayloadRef.current.startPoint.trim(),
-              endPoint: livePayloadRef.current.endPoint.trim(),
-              routeStops: livePayloadRef.current.routeStops
-                .map((s) => s.trim())
-                .filter(Boolean),
-              departureTime: livePayloadRef.current.driverDepartureTime,
-              reachingTime: livePayloadRef.current.driverReachingTime,
-              lat: coords.lat,
-              lng: coords.lng,
-              heading: coords.heading,
-              speedMs: coords.speedMs,
-              accuracy: coords.accuracy,
-              busStatus: livePayloadRef.current.busStatus,
-              statusNote: livePayloadRef.current.statusNote.trim(),
-            });
-          }
-        },
+        (pos) => handleIncomingGpsPosition(pos, activeDriver),
         (err) => {
           setGpsWatching(false);
           setSharingBanner(`GPS tracking warning: ${err.message}`);
         },
-        { enableHighAccuracy: true, maximumAge: 2000, timeout: 15000 }
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 }
       );
     },
-    [sendDriverLocation, stopGpsWatch]
+    [handleIncomingGpsPosition, stopGpsWatch]
   );
 
   const hydrateFromLiveBus = useCallback(
@@ -613,52 +812,61 @@ export function OperationsPortal({
     };
   }, [stopGpsWatch]);
 
-  // Reset speed to 0 km/h when driver stops moving (no GPS movement for >= 10s)
+  // Resolve road polyline for current driver trip so low-network animation follows actual roads
   useEffect(() => {
     if (!isSharing || !driver) return;
+    const s = startPoint.trim();
+    const e = endPoint.trim();
+    if (!s || !e) return;
+    const cleanedStops = routeStops.map((st) => st.trim()).filter(Boolean);
+    const routeKey = `${s}|${cleanedStops.join(',')}|${e}`;
+    if (routePolylineKeyRef.current === routeKey && routePolylineRef.current.length >= 2) {
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const names = [s, ...cleanedStops, e];
+      const near = currentCoords
+        ? { lat: currentCoords.lat, lng: currentCoords.lng }
+        : null;
+      const waypoints: Array<{ lat: number; lng: number }> = [];
+      for (const name of names) {
+        const pt = await geocodePlace(name, near);
+        if (cancelled) return;
+        if (pt) waypoints.push({ lat: pt.lat, lng: pt.lng });
+      }
+      if (waypoints.length >= 2 && !cancelled) {
+        const poly = await fetchRoadRoutePolyline(waypoints);
+        if (!cancelled && poly.length >= 2) {
+          routePolylineRef.current = poly;
+          routePolylineKeyRef.current = routeKey;
+        }
+      }
+    }, 650);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [isSharing, driver, startPoint, endPoint, routeStops, currentCoords]);
+
+  // Active high-accuracy GPS watchdog while sharing (prevents stalled watchPosition on mobile)
+  useEffect(() => {
+    if (!isSharing || !driver || !navigator.geolocation) return;
     const timer = window.setInterval(() => {
       const now = Date.now();
-      const lastRecorded = currentCoords?.recordedAt ?? 0;
-      const isIdle = now - lastRecorded >= 10000;
-      if (!isIdle) return;
-
-      if (currentCoords && currentCoords.speedMs && currentCoords.speedMs > 0) {
-        setCurrentCoords((prev) => (prev ? { ...prev, speedMs: 0 } : prev));
-      }
-
-      const activeBus = liveBuses.find(
-        (b) => b.driverId.toUpperCase() === driver.driverId.toUpperCase()
+      if (now - lastRealFixAtRef.current < 4200) return;
+      navigator.geolocation.getCurrentPosition(
+        (pos) => handleIncomingGpsPosition(pos, driver),
+        () => {
+          // Low GPS/signal — keep recorded speed & existing coordinates intact
+        },
+        { enableHighAccuracy: true, maximumAge: 0, timeout: 8000 }
       );
-      if (
-        activeBus &&
-        activeBus.speedKmh > 0 &&
-        currentCoords &&
-        livePayloadRef.current.startPoint.trim() &&
-        livePayloadRef.current.endPoint.trim()
-      ) {
-        void sendDriverLocation({
-          driverId: driver.driverId,
-          driverName: driver.name,
-          busNo: driver.busNo,
-          startPoint: livePayloadRef.current.startPoint.trim(),
-          endPoint: livePayloadRef.current.endPoint.trim(),
-          routeStops: livePayloadRef.current.routeStops
-            .map((s) => s.trim())
-            .filter(Boolean),
-          departureTime: livePayloadRef.current.driverDepartureTime,
-          reachingTime: livePayloadRef.current.driverReachingTime,
-          lat: currentCoords.lat,
-          lng: currentCoords.lng,
-          heading: currentCoords.heading,
-          speedMs: 0,
-          accuracy: currentCoords.accuracy ?? null,
-          busStatus: livePayloadRef.current.busStatus,
-          statusNote: livePayloadRef.current.statusNote.trim(),
-        });
-      }
-    }, 5000);
+    }, 4500);
     return () => window.clearInterval(timer);
-  }, [isSharing, driver, currentCoords, liveBuses, sendDriverLocation]);
+  }, [isSharing, driver, handleIncomingGpsPosition]);
 
   const handleLicenseFileChange = async (
     e: React.ChangeEvent<HTMLInputElement>
@@ -694,6 +902,7 @@ export function OperationsPortal({
               driverId: driverIdInput,
               name: nameInput,
               busNo: busNoInput,
+              phone: phoneInput,
               pin: pinInput,
               licenseNumber: licenseNumberInput,
               licenseImage: licenseImageData,
@@ -718,6 +927,7 @@ export function OperationsPortal({
         );
         setNameInput('');
         setBusNoInput('');
+        setPhoneInput('');
         setLicenseNumberInput('');
         setLicenseImageData('');
         setPinInput('');
@@ -1040,6 +1250,10 @@ export function OperationsPortal({
         ...currentCoords,
         busStatus,
         statusNote: statusNote.trim(),
+        routeCoordinates:
+          routePolylineRef.current.length >= 2
+            ? routePolylineRef.current
+            : undefined,
       });
     }
 
@@ -1154,12 +1368,31 @@ export function OperationsPortal({
       if (!res.ok) {
         setAdminActionMsg(data.error || 'Failed to update driver status.');
       } else {
+        if (decision === 'reject') {
+          clearDriverLocalStorage(driverId);
+          if (previewLicenseDriver?.driverId === driverId) {
+            setPreviewLicenseDriver(null);
+          }
+          if (
+            driver &&
+            driver.driverId.trim().toUpperCase() ===
+              driverId.trim().toUpperCase()
+          ) {
+            stopGpsWatch();
+            setIsSharing(false);
+            setDriverToken(null);
+            setDriver(null);
+            setCompletedTours([]);
+            setDriverStep('login');
+          }
+        }
         setAdminActionMsg(
           decision === 'approve'
             ? `Approved driver ${driverId}. They can now log in.`
-            : `Rejected driver ${driverId}.`
+            : `Rejected and permanently deleted driver ${driverId} and all their data.`
         );
         await fetchAdminDrivers();
+        await refresh();
       }
     } catch {
       setAdminActionMsg('Network error updating driver registration.');
@@ -1188,8 +1421,21 @@ export function OperationsPortal({
       if (!res.ok) {
         setAdminActionMsg(data.error || 'Failed to delete driver.');
       } else {
+        clearDriverLocalStorage(driverId);
         if (previewLicenseDriver?.driverId === driverId) {
           setPreviewLicenseDriver(null);
+        }
+        if (
+          driver &&
+          driver.driverId.trim().toUpperCase() ===
+            driverId.trim().toUpperCase()
+        ) {
+          stopGpsWatch();
+          setIsSharing(false);
+          setDriverToken(null);
+          setDriver(null);
+          setCompletedTours([]);
+          setDriverStep('login');
         }
         setAdminActionMsg(
           `Deleted driver ${driverId} and removed all their data.`
@@ -1517,6 +1763,22 @@ export function OperationsPortal({
                           placeholder="e.g. 105-B"
                           className="w-full min-h-[44px] px-3.5 py-2.5 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
                         />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                          {t.mobileNumber}
+                        </label>
+                        <div className="relative">
+                          <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="tel"
+                            required
+                            value={phoneInput}
+                            onChange={(e) => setPhoneInput(e.target.value)}
+                            placeholder="e.g. +91 98765 43210"
+                            className="w-full min-h-[44px] pl-10 pr-3.5 py-2.5 text-sm font-mono bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                          />
+                        </div>
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
@@ -2194,6 +2456,9 @@ export function OperationsPortal({
                       <div>
                         <span className="text-slate-500 dark:text-slate-400 block mb-0.5">
                           GPS Coordinates
+                          {typeof currentCoords.accuracy === 'number'
+                            ? ` (±${Math.round(currentCoords.accuracy)}m)`
+                            : ''}
                         </span>
                         <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
                           {currentCoords.lat.toFixed(5)},{' '}
@@ -2238,6 +2503,72 @@ export function OperationsPortal({
       {/* ==================== ADMIN CONSOLE ==================== */}
       {mode === 'admin' && (
         <main className="flex-1 flex flex-col">
+          {adminToken &&
+            (() => {
+              const visibleStoppedAlerts = stoppedAlerts.filter(
+                (a) => !dismissedStoppedKeys[`${a.driverId}:${a.stoppedSince}`]
+              );
+              if (visibleStoppedAlerts.length === 0) return null;
+              return (
+                <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2.5 max-w-md w-[calc(100%-2rem)] sm:w-full">
+                  {visibleStoppedAlerts.map((alert) => {
+                    const key = `${alert.driverId}:${alert.stoppedSince}`;
+                    const liveMins = Math.max(
+                      alert.stoppedMinutes,
+                      Math.floor((liveClockTick - alert.stoppedSince) / 60000)
+                    );
+                    return (
+                      <div
+                        key={key}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setSelectedStoppedAlert(alert)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedStoppedAlert(alert);
+                          }
+                        }}
+                        className="bg-red-600 hover:bg-red-700 text-white border-2 border-red-200 rounded-xl p-4 shadow-2xl cursor-pointer transition-colors"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-white animate-pulse" />
+                            <div className="min-w-0">
+                              <p className="text-sm font-bold leading-snug">
+                                {`The bus no. ${alert.busNo} is stopped at location "${alert.place}"`}
+                              </p>
+                              <p className="text-xs text-red-100 mt-1 font-medium">
+                                {`${t.stoppedForMinutesLabel}: ${liveMins} min · ${t.mobileNumber}: ${alert.driverPhone || '—'}`}
+                              </p>
+                              <p className="text-[11px] text-red-100/90 mt-1 underline">
+                                {lang === 'kn'
+                                  ? 'ಚಾಲಕನ ವಿವರಗಳನ್ನು ನೋಡಲು ಕ್ಲಿಕ್ ಮಾಡಿ'
+                                  : 'Click popup to inspect driver location, duration & mobile'}
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setDismissedStoppedKeys((prev) => ({
+                                ...prev,
+                                [key]: true,
+                              }));
+                            }}
+                            aria-label={t.close}
+                            className="min-w-[30px] min-h-[30px] rounded-md bg-red-700/80 hover:bg-red-800 flex items-center justify-center text-white shrink-0 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           {!adminToken ? (
             <div className="flex-1 flex flex-col items-center justify-center px-4 py-8 sm:py-10 gap-6">
               <div className="max-w-3xl w-full h-40 sm:h-52 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-900 shadow-xs">
@@ -2257,8 +2588,8 @@ export function OperationsPortal({
                 </h1>
                 <p className="text-sm text-slate-600 dark:text-slate-400 mb-6">
                   {lang === 'kn'
-                    ? 'ಬಸ್ ಸಮಯ, ನೇರ ಬಸ್ ನಿಯಂತ್ರಣ ಮತ್ತು ಬಳಕೆದಾರರ ಮಾಹಿತಿಗೆ ಸೀಮಿತ ಪ್ರವೇಶ.'
-                    : 'Restricted access for My Bus schedules, live bus overrides, and user telemetry.'}
+                    ? 'ಬಸ್ ಸಮಯ, ನೇರ ಬಸ್ ನಿಯಂತ್ರಣ ಮತ್ತು ಚಾಲಕರ ಮಾಹಿತಿಗೆ ಸೀಮಿತ ಪ್ರವೇಶ.'
+                    : 'Restricted access for My Bus schedules, live fleet monitoring, and driver operations.'}
                 </p>
 
                 <form onSubmit={handleAdminLogin} className="space-y-4">
@@ -2387,31 +2718,6 @@ export function OperationsPortal({
 
                 <button
                   type="button"
-                  onClick={() => setAdminSubView('users')}
-                  className="group text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-blue-600 dark:hover:border-blue-500 rounded-2xl p-6 transition-all shadow-xs cursor-pointer min-h-[172px] flex flex-col justify-between"
-                >
-                  <div className="flex items-center justify-between">
-                    <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white flex items-center justify-center group-hover:bg-slate-900 dark:group-hover:bg-blue-600 group-hover:text-white transition-colors">
-                      <Users className="w-5 h-5" />
-                    </div>
-                    <span className="font-mono text-sm font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
-                      {stats.activeUsers}
-                    </span>
-                  </div>
-                  <div className="mt-6">
-                    <h2 className="text-xl font-bold text-slate-900 dark:text-white mb-1">
-                      {t.numberOfUsers}
-                    </h2>
-                    <p className="text-sm text-slate-600 dark:text-slate-400">
-                      {lang === 'kn'
-                        ? 'ಪ್ರಯಾಣಿಕರು, ಚಾಲಕರು ಮತ್ತು ಸಕ್ರಿಯ ಸೆಷನ್‌ಗಳನ್ನು ಪರಿಶೀಲಿಸಿ.'
-                        : 'Inspect live connected passengers, drivers, and sessions.'}
-                    </p>
-                  </div>
-                </button>
-
-                <button
-                  type="button"
                   onClick={() => {
                     setAdminActionMsg(null);
                     setAdminSubView('registrations');
@@ -2511,284 +2817,425 @@ export function OperationsPortal({
               onUnauthorized={handleAdminLogout}
             />
           ) : adminSubView === 'timings' ? (
-            <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
-              <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setAdminSubView('dashboard')}
-                    className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>{t.back}</span>
-                  </button>
-                  <div>
-                    <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                      {t.manageBusTimings}
-                    </h1>
-                    <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                      {lang === 'kn'
-                        ? 'ವೇಳಾಪಟ್ಟಿಯನ್ನು ತಕ್ಷಣವೇ ಸೇರಿಸಿ, ಬದಲಾಯಿಸಿ ಅಥವಾ ಅಳಿಸಿ.'
-                        : 'Create, edit, or remove timetables in real time.'}
-                    </p>
-                  </div>
-                </div>
+            (() => {
+              const query = appliedTimingSearch.trim().toLowerCase();
+              const filteredTimings = query
+                ? timings.filter((item) =>
+                    [
+                      item.busNo,
+                      item.route,
+                      item.startPoint,
+                      item.endPoint,
+                      ...item.stops,
+                      item.departureTime,
+                      item.arrivalTime,
+                      item.status,
+                    ]
+                      .join(' ')
+                      .toLowerCase()
+                      .includes(query)
+                  )
+                : timings;
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFormState(EMPTY_FORM);
-                    setFormError(null);
-                    setEditorOpen(true);
-                  }}
-                  className="min-h-[44px] px-4 py-2.5 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-sm font-semibold rounded-lg flex items-center gap-2 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>{t.addBusTiming}</span>
-                </button>
-              </div>
-
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                        <th className="py-3.5 px-4 whitespace-nowrap">
-                          Bus No.
-                        </th>
-                        <th className="py-3.5 px-4 whitespace-nowrap">
-                          Departure
-                        </th>
-                        <th className="py-3.5 px-4 whitespace-nowrap">
-                          Arrival
-                        </th>
-                        <th className="py-3.5 px-4 min-w-[200px]">Route</th>
-                        <th className="py-3.5 px-4 min-w-[180px]">Stops</th>
-                        <th className="py-3.5 px-4 whitespace-nowrap">
-                          Status
-                        </th>
-                        <th className="py-3.5 px-4 text-right whitespace-nowrap">
-                          Actions
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                      {timings.map((item) => (
-                        <tr
-                          key={item.id}
-                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
-                        >
-                          <td className="py-3.5 px-4 font-mono font-semibold text-slate-900 dark:text-white whitespace-nowrap tabular-nums">
-                            {item.busNo}
-                          </td>
-                          <td className="py-3.5 px-4 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap tabular-nums">
-                            {item.departureTime}
-                          </td>
-                          <td className="py-3.5 px-4 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap tabular-nums">
-                            {item.arrivalTime}
-                          </td>
-                          <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white">
-                            {item.route}
-                          </td>
-                          <td className="py-3.5 px-4 text-slate-600 dark:text-slate-400">
-                            {item.stops.length > 0
-                              ? item.stops.join(' · ')
-                              : 'Direct'}
-                          </td>
-                          <td
-                            className={`py-3.5 px-4 font-medium whitespace-nowrap ${
-                              item.status === 'On Time'
-                                ? 'text-emerald-700 dark:text-emerald-400'
-                                : item.status === 'Delayed'
-                                ? 'text-amber-700 dark:text-amber-400'
-                                : 'text-slate-600 dark:text-slate-400'
-                            }`}
-                          >
-                            {item.status}
-                          </td>
-                          <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setFormState({
-                                    id: item.id,
-                                    busNo: item.busNo,
-                                    startPoint: item.startPoint,
-                                    endPoint: item.endPoint,
-                                    stopsText: item.stops.join(', '),
-                                    departureTime: item.departureTime,
-                                    arrivalTime: item.arrivalTime,
-                                  });
-                                  setFormError(null);
-                                  setEditorOpen(true);
-                                }}
-                                className="min-w-[38px] min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 text-xs font-medium cursor-pointer"
-                              >
-                                <Edit3 className="w-3.5 h-3.5" />
-                                <span>Edit</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteTiming(item.id)}
-                                className="min-w-[38px] min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/50 hover:border-red-200 dark:hover:border-red-900 hover:text-red-700 dark:hover:text-red-400 text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 text-xs font-medium cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                                <span>Delete</span>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          ) : adminSubView === 'live' ? (
-            <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
-              <div className="flex items-center gap-3 mb-5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAdminActionMsg(null);
-                      setAdminSubView('dashboard');
-                    }}
-                    className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
-                  >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>{t.back}</span>
-                  </button>
-                  <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                    {t.liveBusesMonitor}
-                  </h1>
-                </div>
-
-                {adminActionMsg && (
-                  <div className="mb-4 p-3.5 rounded-lg bg-slate-900 dark:bg-blue-950 text-white text-xs sm:text-sm flex items-center justify-between">
-                    <span>{adminActionMsg}</span>
-                    <button
-                      type="button"
-                      onClick={() => setAdminActionMsg(null)}
-                      className="text-slate-300 hover:text-white cursor-pointer"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-                  <section className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
-                    <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-                      <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                        {t.liveBuses}
-                      </h2>
-                      <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        {liveBuses.length} {t.active}
-                      </span>
+              return (
+                <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
+                  <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setAdminSubView('dashboard')}
+                        className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                        <span>{t.back}</span>
+                      </button>
+                      <div>
+                        <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+                          {t.manageBusTimings}
+                        </h1>
+                        <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+                          {lang === 'kn'
+                            ? 'ವೇಳಾಪಟ್ಟಿಯನ್ನು ತಕ್ಷಣವೇ ಸೇರಿಸಿ, ಬದಲಾಯಿಸಿ ಅಥವಾ ಅಳಿಸಿ.'
+                            : 'Create, edit, or remove timetables in real time.'}
+                        </p>
+                      </div>
                     </div>
 
-                    {liveBuses.length === 0 ? (
-                      <div className="p-8 text-center flex-1 flex flex-col items-center justify-center">
-                        <Bus className="w-8 h-8 text-slate-300 dark:text-slate-700 mb-2" />
-                        <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                          {t.noLiveBuses}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                          {t.noLiveBusesSub}
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="divide-y divide-slate-200 dark:divide-slate-800 overflow-y-auto max-h-[540px]">
-                        {liveBuses.map((bus) => {
-                          const isIncident =
-                            bus.busStatus && bus.busStatus !== 'Normal';
-                          return (
-                            <div
-                              key={bus.driverId}
-                              className={`p-4 transition-colors ${
-                                selectedLiveBusId === bus.driverId
-                                  ? 'bg-blue-50/70 dark:bg-blue-950/40'
-                                  : ''
-                              }`}
-                            >
-                              <div className="flex items-start justify-between gap-3">
-                                <button
-                                  type="button"
-                                  onClick={() => setSelectedLiveBusId(bus.driverId)}
-                                  className="text-left cursor-pointer flex-1"
-                                >
-                                  <div className="flex items-center gap-2 text-sm">
-                                    <span className="font-mono font-bold text-slate-900 dark:text-white">
-                                      {bus.busNo}
-                                    </span>
-                                    <span className="text-slate-400">·</span>
-                                    <span className="font-medium text-slate-800 dark:text-slate-200">
-                                      {bus.driverName} ({bus.driverId})
-                                    </span>
-                                  </div>
-                                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
-                                    {bus.startPoint} → {bus.endPoint}
-                                  </p>
+                    <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          setAppliedTimingSearch(timingSearchInput.trim());
+                        }}
+                        className="flex flex-wrap items-center gap-2 flex-1 sm:flex-initial"
+                      >
+                        <input
+                          type="text"
+                          value={timingSearchInput}
+                          onChange={(e) => setTimingSearchInput(e.target.value)}
+                          placeholder={t.searchBusTimingPlaceholder}
+                          className="flex-1 sm:w-64 min-h-[42px] px-3.5 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                        <button
+                          type="submit"
+                          className="min-h-[42px] px-4 py-2 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Search className="w-4 h-4" />
+                          <span>{t.searchBtn}</span>
+                        </button>
+                        {appliedTimingSearch && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setTimingSearchInput('');
+                              setAppliedTimingSearch('');
+                            }}
+                            className="min-h-[42px] px-3 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold rounded-lg cursor-pointer"
+                          >
+                            {t.clearBtn}
+                          </button>
+                        )}
+                      </form>
 
-                                  {isIncident && (
-                                    <p
-                                      className={`text-xs font-semibold mt-1.5 flex items-center gap-1.5 ${
-                                        bus.busStatus === 'Delayed'
-                                          ? 'text-amber-700 dark:text-amber-400'
-                                          : 'text-red-600 dark:text-red-400'
-                                      }`}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFormState(EMPTY_FORM);
+                          setFormError(null);
+                          setEditorOpen(true);
+                        }}
+                        className="min-h-[42px] px-4 py-2 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold rounded-lg flex items-center gap-2 cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>{t.addBusTiming}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                            <th className="py-3.5 px-4 whitespace-nowrap">
+                              Bus No.
+                            </th>
+                            <th className="py-3.5 px-4 whitespace-nowrap">
+                              Departure
+                            </th>
+                            <th className="py-3.5 px-4 whitespace-nowrap">
+                              Arrival
+                            </th>
+                            <th className="py-3.5 px-4 min-w-[200px]">Route</th>
+                            <th className="py-3.5 px-4 min-w-[180px]">Stops</th>
+                            <th className="py-3.5 px-4 whitespace-nowrap">
+                              Status
+                            </th>
+                            <th className="py-3.5 px-4 text-right whitespace-nowrap">
+                              Actions
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                          {filteredTimings.length === 0 ? (
+                            <tr>
+                              <td
+                                colSpan={7}
+                                className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400"
+                              >
+                                {appliedTimingSearch
+                                  ? `No bus timings found for "${appliedTimingSearch}".`
+                                  : 'No bus timings configured yet.'}
+                              </td>
+                            </tr>
+                          ) : (
+                            filteredTimings.map((item) => (
+                              <tr
+                                key={item.id}
+                                className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                              >
+                                <td className="py-3.5 px-4 font-mono font-semibold text-slate-900 dark:text-white whitespace-nowrap tabular-nums">
+                                  {item.busNo}
+                                </td>
+                                <td className="py-3.5 px-4 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap tabular-nums">
+                                  {item.departureTime}
+                                </td>
+                                <td className="py-3.5 px-4 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap tabular-nums">
+                                  {item.arrivalTime}
+                                </td>
+                                <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white">
+                                  {item.route}
+                                </td>
+                                <td className="py-3.5 px-4 text-slate-600 dark:text-slate-400">
+                                  {item.stops.length > 0
+                                    ? item.stops.join(' · ')
+                                    : 'Direct'}
+                                </td>
+                                <td
+                                  className={`py-3.5 px-4 font-medium whitespace-nowrap ${
+                                    item.status === 'On Time'
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : item.status === 'Delayed'
+                                      ? 'text-amber-700 dark:text-amber-400'
+                                      : 'text-slate-600 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {item.status}
+                                </td>
+                                <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                                  <div className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setFormState({
+                                          id: item.id,
+                                          busNo: item.busNo,
+                                          startPoint: item.startPoint,
+                                          endPoint: item.endPoint,
+                                          stopsText: item.stops.join(', '),
+                                          departureTime: item.departureTime,
+                                          arrivalTime: item.arrivalTime,
+                                        });
+                                        setFormError(null);
+                                        setEditorOpen(true);
+                                      }}
+                                      className="min-w-[38px] min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 text-xs font-medium cursor-pointer"
                                     >
-                                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                                      <span>
-                                        {t.incidentLabels[bus.busStatus] ||
-                                          bus.busStatus}
-                                        {bus.statusNote
-                                          ? ` — ${bus.statusNote}`
-                                          : ''}
+                                      <Edit3 className="w-3.5 h-3.5" />
+                                      <span>Edit</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleDeleteTiming(item.id)}
+                                      className="min-w-[38px] min-h-[38px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/50 hover:border-red-200 dark:hover:border-red-900 hover:text-red-700 dark:hover:text-red-400 text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 text-xs font-medium cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      <span>Delete</span>
+                                    </button>
+                                  </div>
+                                </td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()
+          ) : adminSubView === 'live' ? (
+            (() => {
+              const query = appliedLiveBusSearch.trim().toLowerCase();
+              const filteredLiveBuses = query
+                ? liveBuses.filter((bus) => {
+                    const hay = [
+                      bus.busNo,
+                      bus.driverName,
+                      bus.driverId,
+                      bus.driverPhone || '',
+                      bus.startPoint,
+                      bus.endPoint,
+                      ...(bus.routeStops || []),
+                    ]
+                      .join(' ')
+                      .toLowerCase();
+                    return hay.includes(query);
+                  })
+                : liveBuses;
+
+              return (
+                <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
+                  <div className="flex flex-wrap items-center justify-between gap-4 mb-5">
+                    <div className="flex items-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdminActionMsg(null);
+                          setAdminSubView('dashboard');
+                        }}
+                        className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
+                      >
+                        <ArrowLeft className="w-4 h-4" />
+                        <span>{t.back}</span>
+                      </button>
+                      <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+                        {t.liveBusesMonitor}
+                      </h1>
+                    </div>
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        setAppliedLiveBusSearch(liveBusSearchInput.trim());
+                      }}
+                      className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
+                    >
+                      <input
+                        type="text"
+                        value={liveBusSearchInput}
+                        onChange={(e) => setLiveBusSearchInput(e.target.value)}
+                        placeholder={t.searchBusPlaceholder}
+                        className="flex-1 sm:w-72 min-h-[42px] px-3.5 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                      <button
+                        type="submit"
+                        className="min-h-[42px] px-4 py-2 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Search className="w-4 h-4" />
+                        <span>{t.searchBtn}</span>
+                      </button>
+                      {appliedLiveBusSearch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLiveBusSearchInput('');
+                            setAppliedLiveBusSearch('');
+                          }}
+                          className="min-h-[42px] px-3 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold rounded-lg cursor-pointer"
+                        >
+                          {t.clearBtn}
+                        </button>
+                      )}
+                    </form>
+                  </div>
+
+                  {adminActionMsg && (
+                    <div className="mb-4 p-3.5 rounded-lg bg-slate-900 dark:bg-blue-950 text-white text-xs sm:text-sm flex items-center justify-between">
+                      <span>{adminActionMsg}</span>
+                      <button
+                        type="button"
+                        onClick={() => setAdminActionMsg(null)}
+                        className="text-slate-300 hover:text-white cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+                    <section className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden flex flex-col">
+                      <div className="px-4 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                        <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                          {t.liveBuses}
+                        </h2>
+                        <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          {filteredLiveBuses.length} {t.active}
+                        </span>
+                      </div>
+
+                      {filteredLiveBuses.length === 0 ? (
+                        <div className="p-8 text-center flex-1 flex flex-col items-center justify-center">
+                          <Bus className="w-8 h-8 text-slate-300 dark:text-slate-700 mb-2" />
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                            {appliedLiveBusSearch
+                              ? `No live buses matching "${appliedLiveBusSearch}"`
+                              : t.noLiveBuses}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                            {appliedLiveBusSearch
+                              ? 'Try another Bus No., driver name, or click Clear.'
+                              : t.noLiveBusesSub}
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-200 dark:divide-slate-800 overflow-y-auto max-h-[540px]">
+                          {filteredLiveBuses.map((bus) => {
+                            const isIncident =
+                              bus.busStatus && bus.busStatus !== 'Normal';
+                            return (
+                              <div
+                                key={bus.driverId}
+                                className={`p-4 transition-colors ${
+                                  selectedLiveBusId === bus.driverId
+                                    ? 'bg-blue-50/70 dark:bg-blue-950/40'
+                                    : ''
+                                }`}
+                              >
+                                <div className="flex items-start justify-between gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedLiveBusId(bus.driverId)}
+                                    className="text-left cursor-pointer flex-1"
+                                  >
+                                    <div className="flex items-center gap-2 text-sm">
+                                      <span className="font-mono font-bold text-slate-900 dark:text-white">
+                                        {bus.busNo}
+                                      </span>
+                                      <span className="text-slate-400">·</span>
+                                      <span className="font-medium text-slate-800 dark:text-slate-200">
+                                        {bus.driverName} ({bus.driverId})
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                                      {bus.startPoint} → {bus.endPoint}
+                                    </p>
+                                    {bus.driverPhone && (
+                                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
+                                        {t.mobileNumber}: {bus.driverPhone}
+                                      </p>
+                                    )}
+
+                                    {isIncident && (
+                                      <p
+                                        className={`text-xs font-semibold mt-1.5 flex items-center gap-1.5 ${
+                                          bus.busStatus === 'Delayed'
+                                            ? 'text-amber-700 dark:text-amber-400'
+                                            : 'text-red-600 dark:text-red-400'
+                                        }`}
+                                      >
+                                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                        <span>
+                                          {t.incidentLabels[bus.busStatus] ||
+                                            bus.busStatus}
+                                          {bus.statusNote
+                                            ? ` — ${bus.statusNote}`
+                                            : ''}
+                                        </span>
+                                      </p>
+                                    )}
+
+                                    <p className="text-xs text-blue-700 dark:text-blue-400 mt-1">
+                                      {bus.directionText} ·{' '}
+                                      <span className="font-mono tabular-nums">
+                                        {bus.speedKmh} km/h
                                       </span>
                                     </p>
-                                  )}
+                                  </button>
 
-                                  <p className="text-xs text-blue-700 dark:text-blue-400 mt-1">
-                                    {bus.directionText} ·{' '}
-                                    <span className="font-mono tabular-nums">
-                                      {bus.speedKmh} km/h
-                                    </span>
-                                  </p>
-                                </button>
-
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleStopDriverSharing(
-                                      bus.driverId,
-                                      bus.busNo
-                                    )
-                                  }
-                                  className="min-h-[40px] px-3 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
-                                >
-                                  <Square className="w-3.5 h-3.5" />
-                                  <span>{t.stopSharing}</span>
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleStopDriverSharing(
+                                        bus.driverId,
+                                        bus.busNo
+                                      )
+                                    }
+                                    className="min-h-[40px] px-3 py-2 bg-red-600 hover:bg-red-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                                  >
+                                    <Square className="w-3.5 h-3.5" />
+                                    <span>{t.stopSharing}</span>
+                                  </button>
+                                </div>
                               </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </section>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
 
-                  <section className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden h-[440px] sm:h-[540px] lg:h-[calc(100vh-190px)] min-h-[400px]">
-                    <LiveTransitMap
-                      liveBuses={liveBuses}
-                      selectedBusId={selectedLiveBusId}
-                      onSelectBus={(id) => setSelectedLiveBusId(id)}
-                      theme={theme}
-                    />
-                  </section>
+                    <section className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden h-[440px] sm:h-[540px] lg:h-[calc(100vh-190px)] min-h-[400px]">
+                      <LiveTransitMap
+                        liveBuses={filteredLiveBuses}
+                        selectedBusId={selectedLiveBusId}
+                        onSelectBus={(id) => setSelectedLiveBusId(id)}
+                        theme={theme}
+                      />
+                    </section>
+                  </div>
                 </div>
-              </div>
+              );
+            })()
             ) : adminSubView === 'registrations' ? (
               <div className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
                 <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
@@ -2879,6 +3326,12 @@ export function OperationsPortal({
                                       {drv.busNo}
                                     </span>
                                   </p>
+                                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                                    {t.mobileNumber}:{' '}
+                                    <span className="font-mono font-semibold text-slate-900 dark:text-slate-200">
+                                      {drv.phone || '—'}
+                                    </span>
+                                  </p>
                                 </div>
                                 <span className="text-[11px] font-mono text-slate-400">
                                   {new Date(drv.createdAt).toLocaleDateString()}
@@ -2948,322 +3401,387 @@ export function OperationsPortal({
                   </div>
                 )}
               </div>
-            ) : adminSubView === 'drivers' ? (
-              <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
-                <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
-                  <div className="flex items-center gap-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAdminActionMsg(null);
-                        setAdminSubView('dashboard');
-                      }}
-                      className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
-                    >
-                      <ArrowLeft className="w-4 h-4" />
-                      <span>{t.back}</span>
-                    </button>
+            ) : (
+              (() => {
+                const approvedDrivers = driversList.filter(
+                  (d) => d.status === 'approved'
+                );
+                const query = appliedDriverSearch.trim().toLowerCase();
+                const visibleDrivers = query
+                  ? approvedDrivers.filter((d) =>
+                      [
+                        d.driverId,
+                        d.name,
+                        d.busNo,
+                        d.phone || '',
+                        d.licenseNumber || '',
+                      ]
+                        .join(' ')
+                        .toLowerCase()
+                        .includes(query)
+                    )
+                  : approvedDrivers;
+
+                return (
+                  <div className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
+                    <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdminActionMsg(null);
+                            setAdminSubView('dashboard');
+                          }}
+                          className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
+                        >
+                          <ArrowLeft className="w-4 h-4" />
+                          <span>{t.back}</span>
+                        </button>
+                        <div>
+                          <h1 className="text-xl font-bold text-slate-900 dark:text-white">
+                            {t.registeredDrivers}
+                          </h1>
+                          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+                            {t.totalRegisteredDriversAll}:{' '}
+                            <span className="font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                              {driversList.length}
+                            </span>
+                            {' · '}
+                            {t.approved}:{' '}
+                            <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                              {approvedDrivers.length}
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          setAppliedDriverSearch(driverSearchInput.trim());
+                        }}
+                        className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
+                      >
+                        <input
+                          type="text"
+                          value={driverSearchInput}
+                          onChange={(e) => setDriverSearchInput(e.target.value)}
+                          placeholder={t.searchDriverPlaceholder}
+                          className="flex-1 sm:w-72 min-h-[42px] px-3.5 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                        <button
+                          type="submit"
+                          className="min-h-[42px] px-4 py-2 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Search className="w-4 h-4" />
+                          <span>{t.searchBtn}</span>
+                        </button>
+                        {appliedDriverSearch && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDriverSearchInput('');
+                              setAppliedDriverSearch('');
+                            }}
+                            className="min-h-[42px] px-3 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold rounded-lg cursor-pointer"
+                          >
+                            {t.clearBtn}
+                          </button>
+                        )}
+                      </form>
+                    </div>
+
+                    {adminActionMsg && (
+                      <div className="mb-4 p-3.5 rounded-lg bg-slate-900 dark:bg-blue-950 text-white text-xs sm:text-sm flex items-center justify-between">
+                        <span>{adminActionMsg}</span>
+                        <button
+                          type="button"
+                          onClick={() => setAdminActionMsg(null)}
+                          className="text-slate-300 hover:text-white cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+
+                    <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left border-collapse">
+                          <thead>
+                            <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
+                              <th className="py-3.5 px-4 whitespace-nowrap">
+                                {t.driverId}
+                              </th>
+                              <th className="py-3.5 px-4 whitespace-nowrap">
+                                {t.driverName}
+                              </th>
+                              <th className="py-3.5 px-4 whitespace-nowrap">
+                                {t.assignedBusNo}
+                              </th>
+                              <th className="py-3.5 px-4 whitespace-nowrap">
+                                {t.mobileNumber}
+                              </th>
+                              <th className="py-3.5 px-4 whitespace-nowrap">
+                                {t.drivingLicenseNumber}
+                              </th>
+                              <th className="py-3.5 px-4 whitespace-nowrap">
+                                {t.drivingLicensePhoto}
+                              </th>
+                              <th className="py-3.5 px-4 whitespace-nowrap">
+                                {t.status}
+                              </th>
+                              <th className="py-3.5 px-4 text-right whitespace-nowrap">
+                                Actions
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                            {visibleDrivers.length === 0 ? (
+                              <tr>
+                                <td
+                                  colSpan={8}
+                                  className="py-10 px-4 text-center text-sm text-slate-500 dark:text-slate-400"
+                                >
+                                  {appliedDriverSearch
+                                    ? `No approved driver details found for "${appliedDriverSearch}".`
+                                    : 'No approved drivers registered yet.'}
+                                </td>
+                              </tr>
+                            ) : (
+                              visibleDrivers.map((drv) => {
+                                const isLiveNow = liveBuses.some(
+                                  (b) => b.driverId === drv.driverId
+                                );
+                                const busy = reviewingDriverId === drv.driverId;
+                                return (
+                                  <tr
+                                    key={drv.driverId}
+                                    className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                                  >
+                                    <td className="py-3.5 px-4 font-mono font-semibold text-slate-900 dark:text-white whitespace-nowrap">
+                                      {drv.driverId}
+                                    </td>
+                                    <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white whitespace-nowrap">
+                                      <div className="flex items-center gap-2">
+                                        <span>{drv.name}</span>
+                                        {isLiveNow && (
+                                          <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                                            Live
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                    <td className="py-3.5 px-4 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                                      {drv.busNo}
+                                    </td>
+                                    <td className="py-3.5 px-4 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                      {drv.phone || '—'}
+                                    </td>
+                                    <td className="py-3.5 px-4 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                                      {drv.licenseNumber || '—'}
+                                    </td>
+                                    <td className="py-3.5 px-4 whitespace-nowrap">
+                                      {drv.licenseImage &&
+                                      isSafeDataImageUrl(drv.licenseImage) ? (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setPreviewLicenseDriver(drv)
+                                          }
+                                          className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-blue-700 dark:text-blue-400 inline-flex items-center gap-1.5 cursor-pointer"
+                                        >
+                                          <Eye className="w-3.5 h-3.5" />
+                                          <span>{t.viewLicense}</span>
+                                        </button>
+                                      ) : (
+                                        <span className="text-xs text-slate-400">
+                                          No photo
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-3.5 px-4 whitespace-nowrap">
+                                      <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                                        {t.approved}
+                                      </span>
+                                    </td>
+                                    <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                                      <button
+                                        type="button"
+                                        disabled={busy}
+                                        onClick={() =>
+                                          handleDeleteDriver(drv.driverId)
+                                        }
+                                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/50 hover:border-red-200 dark:hover:border-red-900 hover:text-red-700 dark:hover:text-red-400 text-slate-600 dark:text-slate-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                        <span>{t.deleteDriver}</span>
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()
+            )}
+
+          {selectedStoppedAlert && (
+            <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="bg-white dark:bg-slate-900 border-2 border-red-500 rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl">
+                <div className="flex items-start justify-between gap-3 mb-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-red-600 text-white flex items-center justify-center shrink-0">
+                      <AlertTriangle className="w-5 h-5" />
+                    </div>
                     <div>
-                      <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                        {t.registeredDrivers}
-                      </h1>
-                      <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                        {lang === 'kn'
-                          ? 'ನೋಂದಾಯಿತ ಎಲ್ಲಾ ಚಾಲಕರು ಮತ್ತು ಅವರ ಲೈಸೆನ್ಸ್ ವಿವರಗಳು.'
-                          : 'Complete directory of all registered drivers and licence verification status.'}
+                      <p className="text-xs font-bold uppercase tracking-wider text-red-600 dark:text-red-400">
+                        {t.stoppedAlertDetailsTitle}
+                      </p>
+                      <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                        Bus No. {selectedStoppedAlert.busNo}
+                      </h3>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStoppedAlert(null)}
+                    aria-label={t.close}
+                    className="min-w-[40px] min-h-[40px] rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="space-y-3 text-sm bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 rounded-xl p-4 mb-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {t.currentLocationLabel}
+                    </span>
+                    <div className="text-right">
+                      <p className="font-semibold text-slate-900 dark:text-white">
+                        {selectedStoppedAlert.place}
+                      </p>
+                      <p className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                        {selectedStoppedAlert.lat.toFixed(5)},{' '}
+                        {selectedStoppedAlert.lng.toFixed(5)}
                       </p>
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-1 rounded-lg">
-                    {(['all', 'approved', 'pending', 'rejected'] as const).map(
-                      (statusKey) => (
-                        <button
-                          key={statusKey}
-                          type="button"
-                          onClick={() => setDriverFilter(statusKey)}
-                          className={`min-h-[34px] px-3 py-1 rounded-md text-xs font-semibold capitalize transition-colors cursor-pointer ${
-                            driverFilter === statusKey
-                              ? 'bg-blue-700 text-white dark:bg-blue-600'
-                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                          }`}
-                        >
-                          {statusKey === 'all'
-                            ? t.all
-                            : statusKey === 'approved'
-                            ? t.approved
-                            : statusKey === 'pending'
-                            ? t.pending
-                            : t.rejected}
-                        </button>
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-red-200/70 dark:border-red-900/40">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {t.stoppedForMinutesLabel}
+                    </span>
+                    <span className="font-mono font-bold text-red-600 dark:text-red-400">
+                      {Math.max(
+                        selectedStoppedAlert.stoppedMinutes,
+                        Math.floor(
+                          (liveClockTick - selectedStoppedAlert.stoppedSince) /
+                            60000
+                        )
+                      )}{' '}
+                      min (since{' '}
+                      {new Date(
+                        selectedStoppedAlert.stoppedSince
+                      ).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
                       )
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-red-200/70 dark:border-red-900/40">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {t.driverName}
+                    </span>
+                    <span className="font-semibold text-slate-900 dark:text-white">
+                      {selectedStoppedAlert.driverName} (
+                      {selectedStoppedAlert.driverId})
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-red-200/70 dark:border-red-900/40">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {t.mobileNumber}
+                    </span>
+                    {selectedStoppedAlert.driverPhone ? (
+                      <a
+                        href={`tel:${selectedStoppedAlert.driverPhone}`}
+                        className="font-mono font-bold text-blue-700 dark:text-blue-400 hover:underline inline-flex items-center gap-1.5"
+                      >
+                        <Phone className="w-3.5 h-3.5" />
+                        <span>{selectedStoppedAlert.driverPhone}</span>
+                      </a>
+                    ) : (
+                      <span className="font-mono text-slate-500">—</span>
                     )}
                   </div>
+
+                  <div className="flex items-center justify-between gap-3 pt-2 border-t border-red-200/70 dark:border-red-900/40">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                      {t.route}
+                    </span>
+                    <span className="font-medium text-slate-900 dark:text-white text-right">
+                      {selectedStoppedAlert.startPoint} →{' '}
+                      {selectedStoppedAlert.endPoint}
+                    </span>
+                  </div>
+
+                  {selectedStoppedAlert.busStatus !== 'Normal' && (
+                    <div className="flex items-center justify-between gap-3 pt-2 border-t border-red-200/70 dark:border-red-900/40">
+                      <span className="text-xs font-semibold text-slate-600 dark:text-slate-400">
+                        {t.status}
+                      </span>
+                      <span className="font-semibold text-red-600 dark:text-red-400 text-right">
+                        {selectedStoppedAlert.busStatus}
+                        {selectedStoppedAlert.statusNote
+                          ? ` — ${selectedStoppedAlert.statusNote}`
+                          : ''}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
-                {adminActionMsg && (
-                  <div className="mb-4 p-3.5 rounded-lg bg-slate-900 dark:bg-blue-950 text-white text-xs sm:text-sm flex items-center justify-between">
-                    <span>{adminActionMsg}</span>
-                    <button
-                      type="button"
-                      onClick={() => setAdminActionMsg(null)}
-                      className="text-slate-300 hover:text-white cursor-pointer"
-                    >
-                      Dismiss
-                    </button>
-                  </div>
-                )}
-
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse">
-                      <thead>
-                        <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-xs font-semibold text-slate-600 dark:text-slate-400">
-                          <th className="py-3.5 px-4 whitespace-nowrap">
-                            {t.driverId}
-                          </th>
-                          <th className="py-3.5 px-4 whitespace-nowrap">
-                            {t.driverName}
-                          </th>
-                          <th className="py-3.5 px-4 whitespace-nowrap">
-                            {t.assignedBusNo}
-                          </th>
-                          <th className="py-3.5 px-4 whitespace-nowrap">
-                            {t.drivingLicenseNumber}
-                          </th>
-                          <th className="py-3.5 px-4 whitespace-nowrap">
-                            {t.drivingLicensePhoto}
-                          </th>
-                          <th className="py-3.5 px-4 whitespace-nowrap">
-                            {t.status}
-                          </th>
-                          <th className="py-3.5 px-4 text-right whitespace-nowrap">
-                            Actions
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                        {driversList
-                          .filter(
-                            (d) =>
-                              driverFilter === 'all' || d.status === driverFilter
-                          )
-                          .map((drv) => {
-                            const isLiveNow = liveBuses.some(
-                              (b) => b.driverId === drv.driverId
-                            );
-                            const busy = reviewingDriverId === drv.driverId;
-                            return (
-                              <tr
-                                key={drv.driverId}
-                                className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
-                              >
-                                <td className="py-3.5 px-4 font-mono font-semibold text-slate-900 dark:text-white whitespace-nowrap">
-                                  {drv.driverId}
-                                </td>
-                                <td className="py-3.5 px-4 font-medium text-slate-900 dark:text-white whitespace-nowrap">
-                                  <div className="flex items-center gap-2">
-                                    <span>{drv.name}</span>
-                                    {isLiveNow && (
-                                      <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
-                                        Live
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="py-3.5 px-4 font-mono text-slate-800 dark:text-slate-200 whitespace-nowrap">
-                                  {drv.busNo}
-                                </td>
-                                <td className="py-3.5 px-4 font-mono text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                                  {drv.licenseNumber || '—'}
-                                </td>
-                                <td className="py-3.5 px-4 whitespace-nowrap">
-                                  {drv.licenseImage &&
-                                  isSafeDataImageUrl(drv.licenseImage) ? (
-                                    <button
-                                      type="button"
-                                      onClick={() => setPreviewLicenseDriver(drv)}
-                                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-blue-700 dark:text-blue-400 inline-flex items-center gap-1.5 cursor-pointer"
-                                    >
-                                      <Eye className="w-3.5 h-3.5" />
-                                      <span>{t.viewLicense}</span>
-                                    </button>
-                                  ) : (
-                                    <span className="text-xs text-slate-400">
-                                      No photo
-                                    </span>
-                                  )}
-                                </td>
-                                <td className="py-3.5 px-4 whitespace-nowrap">
-                                  <span
-                                    className={`text-xs font-semibold px-2.5 py-1 rounded-md ${
-                                      drv.status === 'approved'
-                                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                                        : drv.status === 'pending'
-                                        ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                                        : 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300'
-                                    }`}
-                                  >
-                                    {drv.status === 'approved'
-                                      ? t.approved
-                                      : drv.status === 'pending'
-                                      ? t.pending
-                                      : t.rejected}
-                                  </span>
-                                </td>
-                                <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                                  <div className="inline-flex items-center gap-1.5">
-                                    {drv.status !== 'approved' && (
-                                      <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() =>
-                                          handleDriverDecision(
-                                            drv.driverId,
-                                            'approve'
-                                          )
-                                        }
-                                        className="min-h-[34px] px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                      >
-                                        <UserCheck className="w-3.5 h-3.5" />
-                                        <span>{t.approveDriver}</span>
-                                      </button>
-                                    )}
-                                    {drv.status !== 'rejected' && (
-                                      <button
-                                        type="button"
-                                        disabled={busy}
-                                        onClick={() =>
-                                          handleDriverDecision(
-                                            drv.driverId,
-                                            'reject'
-                                          )
-                                        }
-                                        className="min-h-[34px] px-2.5 py-1 rounded-lg border border-red-200 dark:border-red-900/60 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-700 dark:text-red-400 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                                      >
-                                        <UserX className="w-3.5 h-3.5" />
-                                        <span>{t.rejectDriver}</span>
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() =>
-                                        handleDeleteDriver(drv.driverId)
-                                      }
-                                      className="min-h-[34px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-red-50 dark:hover:bg-red-950/50 hover:border-red-200 dark:hover:border-red-900 hover:text-red-700 dark:hover:text-red-400 text-slate-600 dark:text-slate-300 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                      <span>{t.deleteDriver}</span>
-                                    </button>
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-8 py-6 sm:py-8">
-                <div className="flex items-center gap-3 mb-6">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => setAdminSubView('dashboard')}
-                    className="min-w-[44px] min-h-[44px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-sm font-medium cursor-pointer"
+                    onClick={() => {
+                      setSelectedLiveBusId(selectedStoppedAlert.driverId);
+                      setAdminSubView('live');
+                      setSelectedStoppedAlert(null);
+                    }}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                   >
-                    <ArrowLeft className="w-4 h-4" />
-                    <span>{t.back}</span>
+                    <MapPin className="w-4 h-4" />
+                    <span>{t.viewOnLiveMap}</span>
                   </button>
-                  <div>
-                    <h1 className="text-xl font-bold text-slate-900 dark:text-white">
-                      {t.numberOfUsers}
-                    </h1>
-                    <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
-                      {lang === 'kn'
-                        ? 'ಪ್ರಯಾಣಿಕರು ಮತ್ತು ಚಾಲಕರ ನೇರ ಸಂಪರ್ಕ ಸಂಖ್ಯೆಗಳು.'
-                        : 'Real-time active connection counts across riders and fleet.'}
-                    </p>
-                  </div>
-                </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-2">
-                    Active Rider Users
-                  </span>
-                  <span className="font-mono text-3xl font-bold text-blue-700 dark:text-blue-400 tabular-nums">
-                    {stats.activeUsers}
-                  </span>
-                </div>
-
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-2">
-                    Connected Drivers
-                  </span>
-                  <span className="font-mono text-3xl font-bold text-slate-900 dark:text-white tabular-nums">
-                    {stats.activeDrivers}
-                  </span>
-                </div>
-
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-2">
-                    Live Sharing Buses
-                  </span>
-                  <span className="font-mono text-3xl font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                    {stats.liveBusCount}
-                  </span>
-                </div>
-
-                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 block mb-2">
-                    Total Active Connections
-                  </span>
-                  <span className="font-mono text-3xl font-bold text-slate-900 dark:text-white tabular-nums">
-                    {stats.totalConnections}
-                  </span>
-                </div>
-              </div>
-
-              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6">
-                <h2 className="text-base font-bold text-slate-900 dark:text-white mb-3">
-                  Session Breakdown
-                </h2>
-                <div className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-                  <div className="py-3 flex items-center justify-between">
-                    <span className="text-slate-600 dark:text-slate-400">
-                      Passenger / User Sessions
-                    </span>
-                    <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
-                      {stats.activeUsers}
-                    </span>
-                  </div>
-                  <div className="py-3 flex items-center justify-between">
-                    <span className="text-slate-600 dark:text-slate-400">
-                      Driver Console Sessions
-                    </span>
-                    <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
-                      {stats.activeDrivers}
-                    </span>
-                  </div>
-                  <div className="py-3 flex items-center justify-between">
-                    <span className="text-slate-600 dark:text-slate-400">
-                      Admin Console Sessions
-                    </span>
-                    <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
-                      {stats.activeAdmins}
-                    </span>
-                  </div>
-                  <div className="py-3 flex items-center justify-between">
-                    <span className="text-slate-600 dark:text-slate-400">
-                      Scheduled Bus Routes
-                    </span>
-                    <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
-                      {stats.timingCount}
-                    </span>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleStopDriverSharing(
+                        selectedStoppedAlert.driverId,
+                        selectedStoppedAlert.busNo
+                      );
+                      setSelectedStoppedAlert(null);
+                    }}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Square className="w-4 h-4" />
+                    <span>{t.stopSharing}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStoppedAlert(null)}
+                    className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold cursor-pointer"
+                  >
+                    {t.close}
+                  </button>
                 </div>
               </div>
             </div>

@@ -146,6 +146,19 @@ export interface Translations {
   noCompletedTours: string;
   tourLoadedMsg: string;
   completedTimesLabel: string;
+  mobileNumber: string;
+  totalRegisteredDriversAll: string;
+  searchBtn: string;
+  clearBtn: string;
+  searchDriverPlaceholder: string;
+  searchBusPlaceholder: string;
+  searchBusTimingPlaceholder: string;
+  stoppedAlertDetailsTitle: string;
+  stoppedForMinutesLabel: string;
+  currentLocationLabel: string;
+  viewOnLiveMap: string;
+  gpsAccuracyLabel: string;
+  lowNetworkNotice: string;
   incidentLabels: Record<BusIncidentStatus, string>;
 }
 
@@ -313,6 +326,19 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
       'No completed tours yet. When you finish a trip and stop sharing, your tour will be saved here.',
     tourLoadedMsg: 'Tour details filled automatically. Ready to start sharing.',
     completedTimesLabel: 'completed',
+    mobileNumber: 'Mobile Number',
+    totalRegisteredDriversAll: 'Total Drivers Registered (All)',
+    searchBtn: 'Search',
+    clearBtn: 'Clear',
+    searchDriverPlaceholder: 'Search by Driver ID, name, mobile, or Bus No...',
+    searchBusPlaceholder: 'Search by Bus No., driver, or route...',
+    searchBusTimingPlaceholder: 'Search by Bus No., route, or stop...',
+    stoppedAlertDetailsTitle: 'Stopped Bus Details',
+    stoppedForMinutesLabel: 'Stopped Duration',
+    currentLocationLabel: 'Current Location',
+    viewOnLiveMap: 'View on Live Map',
+    gpsAccuracyLabel: 'GPS Accuracy',
+    lowNetworkNotice: 'Low network — queuing & preserving recorded speed',
     incidentLabels: {
       Normal: 'Normal',
       Delayed: 'Delayed',
@@ -487,6 +513,19 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
       'ಇನ್ನೂ ಯಾವುದೇ ಪ್ರವಾಸಗಳು ಉಳಿಸಲ್ಪಟ್ಟಿಲ್ಲ. ನೀವು ಪ್ರಯಾಣ ಮುಗಿಸಿ ಹಂಚಿಕೆ ನಿಲ್ಲಿಸಿದಾಗ ಇಲ್ಲಿ ಉಳಿಯುತ್ತದೆ.',
     tourLoadedMsg: 'ಪ್ರವಾಸದ ವಿವರಗಳನ್ನು ಸ್ವಯಂಚಾಲಿತವಾಗಿ ತುಂಬಲಾಗಿದೆ. ಹಂಚಿಕೆ ಪ್ರಾರಂಭಿಸಲು ಸಿದ್ಧವಾಗಿದೆ.',
     completedTimesLabel: 'ಬಾರಿ',
+    mobileNumber: 'ಮೊಬೈಲ್ ಸಂಖ್ಯೆ',
+    totalRegisteredDriversAll: 'ನೋಂದಾಯಿತ ಒಟ್ಟು ಚಾಲಕರು (ಎಲ್ಲಾ)',
+    searchBtn: 'ಹುಡುಕಿ',
+    clearBtn: 'ತೆರವುಗೊಳಿಸಿ',
+    searchDriverPlaceholder: 'ಚಾಲಕ ID, ಹೆಸರು, ಮೊಬೈಲ್ ಅಥವಾ ಬಸ್ ಸಂಖ್ಯೆ ಹುಡುಕಿ...',
+    searchBusPlaceholder: 'ಬಸ್ ಸಂಖ್ಯೆ, ಚಾಲಕ ಅಥವಾ ಮಾರ್ಗ ಹುಡುಕಿ...',
+    searchBusTimingPlaceholder: 'ಬಸ್ ಸಂಖ್ಯೆ, ಮಾರ್ಗ ಅಥವಾ ನಿಲ್ದಾಣ ಹುಡುಕಿ...',
+    stoppedAlertDetailsTitle: 'ನಿಂತಿರುವ ಬಸ್ ವಿವರಗಳು',
+    stoppedForMinutesLabel: 'ನಿಂತಿರುವ ಅವಧಿ',
+    currentLocationLabel: 'ಪ್ರಸ್ತುತ ಸ್ಥಳ',
+    viewOnLiveMap: 'ನೇರ ನಕ್ಷೆಯಲ್ಲಿ ನೋಡಿ',
+    gpsAccuracyLabel: 'GPS ನಿಖರತೆ',
+    lowNetworkNotice: 'ಕಡಿಮೆ ನೆಟ್‌ವರ್ಕ್ — ವೇಗವನ್ನು ಉಳಿಸಿ ಚಲನೆ ಮುಂದುವರಿದಿದೆ',
     incidentLabels: {
       Normal: 'ಸಾಮಾನ್ಯ',
       Delayed: 'ವಿಳಂಬ',

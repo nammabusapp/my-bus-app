@@ -28,6 +28,7 @@ export interface BusTiming {
 export interface LiveBus {
   driverId: string;
   driverName: string;
+  driverPhone?: string;
   busNo: string;
   startPoint: string;
   endPoint: string;
@@ -38,11 +39,32 @@ export interface LiveBus {
   lng: number;
   heading: number | null;
   speedKmh: number;
+  lastMovingSpeedKmh?: number;
+  accuracy?: number | null;
   directionText: string;
   busStatus: BusIncidentStatus;
   statusNote?: string;
   routeCoordinates?: [number, number][];
   updatedAt: number;
+  lastRealGpsAt?: number;
+  stoppedSince?: number;
+  stoppedPlace?: string;
+}
+
+export interface StoppedBusAlert {
+  driverId: string;
+  driverName: string;
+  driverPhone: string;
+  busNo: string;
+  place: string;
+  lat: number;
+  lng: number;
+  stoppedSince: number;
+  stoppedMinutes: number;
+  startPoint: string;
+  endPoint: string;
+  busStatus: BusIncidentStatus;
+  statusNote?: string;
 }
 
 export interface DriverPunctualityRecord {
@@ -106,6 +128,7 @@ export interface DriverProfile {
   driverId: string;
   name: string;
   busNo: string;
+  phone?: string;
   licenseNumber?: string;
   status?: DriverRegistrationStatus;
 }
@@ -114,6 +137,7 @@ export interface DriverRecord {
   driverId: string;
   name: string;
   busNo: string;
+  phone?: string;
   licenseNumber: string;
   licenseImage: string;
   status: DriverRegistrationStatus;
@@ -169,7 +193,6 @@ export type AdminSubView =
   | 'performance'
   | 'timings'
   | 'live'
-  | 'users'
   | 'registrations'
   | 'drivers';
 

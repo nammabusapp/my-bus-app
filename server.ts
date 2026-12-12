@@ -38,6 +38,7 @@ type BusIncidentStatus =
 interface LiveBus {
   driverId: string;
   driverName: string;
+  driverPhone?: string;
   busNo: string;
   startPoint: string;
   endPoint: string;
@@ -48,11 +49,32 @@ interface LiveBus {
   lng: number;
   heading: number | null;
   speedKmh: number;
+  lastMovingSpeedKmh?: number;
+  accuracy?: number | null;
   directionText: string;
   busStatus: BusIncidentStatus;
   statusNote?: string;
   routeCoordinates?: [number, number][];
   updatedAt: number;
+  lastRealGpsAt?: number;
+  stoppedSince?: number;
+  stoppedPlace?: string;
+}
+
+interface StoppedBusAlert {
+  driverId: string;
+  driverName: string;
+  driverPhone: string;
+  busNo: string;
+  place: string;
+  lat: number;
+  lng: number;
+  stoppedSince: number;
+  stoppedMinutes: number;
+  startPoint: string;
+  endPoint: string;
+  busStatus: BusIncidentStatus;
+  statusNote?: string;
 }
 
 interface DriverPunctualityRecord {
@@ -77,6 +99,7 @@ interface DriverAccount {
   driverId: string;
   name: string;
   busNo: string;
+  phone: string;
   pin: string;
   licenseNumber: string;
   licenseImage: string;
@@ -207,6 +230,40 @@ const supabaseKey =
 
 const supabase = createSafeSupabaseClient(supabaseUrl, supabaseKey);
 const isSupabaseConfigured = supabase !== null;
+let supabaseUnavailableUntil = 0;
+
+function isSupabaseActiveNow(): boolean {
+  return supabase !== null && Date.now() >= supabaseUnavailableUntil;
+}
+
+function isNetworkErrorMessage(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('fetch failed') ||
+    lower.includes('network') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('etimedout') ||
+    lower.includes('socket') ||
+    lower.includes('aborted')
+  );
+}
+
+function markSupabaseUnavailableIfNetworkError(errOrMsg: unknown): boolean {
+  const msg =
+    errOrMsg instanceof Error
+      ? errOrMsg.message
+      : typeof errOrMsg === 'object' &&
+        errOrMsg !== null &&
+        'message' in errOrMsg
+      ? String((errOrMsg as { message: unknown }).message)
+      : String(errOrMsg || '');
+  if (isNetworkErrorMessage(msg)) {
+    supabaseUnavailableUntil = Date.now() + 60_000;
+    return true;
+  }
+  return false;
+}
 
 function normalizeDriverStatus(raw: unknown): DriverRegistrationStatus {
   const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -225,6 +282,7 @@ function normalizeDriverAccount(d: Partial<DriverAccount>): DriverAccount {
     driverId: String(d.driverId || '').trim().toUpperCase(),
     name: String(d.name || '').trim(),
     busNo: String(d.busNo || '').trim().toUpperCase(),
+    phone: String(d.phone || '').trim(),
     pin: String(d.pin || ''),
     licenseNumber: String(d.licenseNumber || '').trim(),
     licenseImage: typeof d.licenseImage === 'string' ? d.licenseImage : '',
@@ -239,6 +297,7 @@ function toPublicDriver(d: DriverAccount) {
     driverId: d.driverId,
     name: d.name,
     busNo: d.busNo,
+    phone: d.phone || '',
     licenseNumber: d.licenseNumber,
     licenseImage: d.licenseImage,
     status: d.status,
@@ -413,115 +472,161 @@ function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number)
 }
 
 async function syncTimingToSupabase(timing: BusTiming) {
-  if (!supabase) return;
-  const { error } = await supabase.from('bus_timings').upsert({
-    id: timing.id,
-    bus_no: timing.busNo,
-    route: timing.route,
-    start_point: timing.startPoint,
-    end_point: timing.endPoint,
-    stops: timing.stops,
-    departure_time: timing.departureTime,
-    arrival_time: timing.arrivalTime,
-    frequency: timing.frequency,
-    status: timing.status,
-    updated_at: new Date().toISOString(),
-  });
-  if (error) {
-    console.warn('Supabase bus_timings upsert error:', error.message);
+  if (!supabase || !isSupabaseActiveNow()) return;
+  try {
+    const { error } = await supabase.from('bus_timings').upsert({
+      id: timing.id,
+      bus_no: timing.busNo,
+      route: timing.route,
+      start_point: timing.startPoint,
+      end_point: timing.endPoint,
+      stops: timing.stops,
+      departure_time: timing.departureTime,
+      arrival_time: timing.arrivalTime,
+      frequency: timing.frequency,
+      status: timing.status,
+      updated_at: new Date().toISOString(),
+    });
+    if (error && !markSupabaseUnavailableIfNetworkError(error)) {
+      console.warn('Supabase bus_timings upsert error:', error.message);
+    }
+  } catch (err) {
+    markSupabaseUnavailableIfNetworkError(err);
   }
 }
 
 async function syncDriverToSupabase(driver: DriverAccount) {
-  if (!supabase) return;
-  const { error } = await supabase.from('drivers').upsert({
-    driver_id: driver.driverId,
-    name: driver.name,
-    bus_no: driver.busNo,
-    pin: driver.pin,
-    license_number: driver.licenseNumber,
-    license_image: driver.licenseImage,
-    status: driver.status,
-    reviewed_at: driver.reviewedAt
-      ? new Date(driver.reviewedAt).toISOString()
-      : null,
-    created_at: new Date(driver.createdAt).toISOString(),
-  });
-  if (error) {
-    console.warn('Supabase drivers upsert error:', error.message);
-    if (error.message.includes('column')) {
-      const { error: fallbackError } = await supabase.from('drivers').upsert({
-        driver_id: driver.driverId,
-        name: driver.name,
-        bus_no: driver.busNo,
-        pin: driver.pin,
-      });
-      if (fallbackError) {
-        console.warn('Supabase legacy drivers upsert error:', fallbackError.message);
+  if (!supabase || !isSupabaseActiveNow()) return;
+  try {
+    const { error } = await supabase.from('drivers').upsert({
+      driver_id: driver.driverId,
+      name: driver.name,
+      bus_no: driver.busNo,
+      phone: driver.phone || '',
+      pin: driver.pin,
+      license_number: driver.licenseNumber,
+      license_image: driver.licenseImage,
+      status: driver.status,
+      reviewed_at: driver.reviewedAt
+        ? new Date(driver.reviewedAt).toISOString()
+        : null,
+      created_at: new Date(driver.createdAt).toISOString(),
+    });
+    if (error) {
+      if (markSupabaseUnavailableIfNetworkError(error)) return;
+      console.warn('Supabase drivers upsert error:', error.message);
+      if (error.message.includes('column')) {
+        const { error: fallbackError } = await supabase.from('drivers').upsert({
+          driver_id: driver.driverId,
+          name: driver.name,
+          bus_no: driver.busNo,
+          pin: driver.pin,
+          license_number: driver.licenseNumber,
+          license_image: driver.licenseImage,
+          status: driver.status,
+          reviewed_at: driver.reviewedAt
+            ? new Date(driver.reviewedAt).toISOString()
+            : null,
+          created_at: new Date(driver.createdAt).toISOString(),
+        });
+        if (
+          fallbackError &&
+          !markSupabaseUnavailableIfNetworkError(fallbackError)
+        ) {
+          console.warn(
+            'Supabase legacy drivers upsert error:',
+            fallbackError.message
+          );
+        }
       }
     }
+  } catch (err) {
+    markSupabaseUnavailableIfNetworkError(err);
   }
 }
 
 async function deleteTimingInSupabase(id: string) {
-  if (!supabase) return;
-  const { error } = await supabase.from('bus_timings').delete().eq('id', id);
-  if (error) {
-    console.warn('Supabase bus_timings delete error:', error.message);
+  if (!supabase || !isSupabaseActiveNow()) return;
+  try {
+    const { error } = await supabase.from('bus_timings').delete().eq('id', id);
+    if (error && !markSupabaseUnavailableIfNetworkError(error)) {
+      console.warn('Supabase bus_timings delete error:', error.message);
+    }
+  } catch (err) {
+    markSupabaseUnavailableIfNetworkError(err);
   }
 }
 
 async function deleteDriverInSupabase(driverId: string) {
-  if (!supabase) return;
-  const { error: driverErr } = await supabase
-    .from('drivers')
-    .delete()
-    .eq('driver_id', driverId);
-  if (driverErr) {
-    console.warn('Supabase drivers delete error:', driverErr.message);
-  }
-  const { error: liveErr } = await supabase
-    .from('live_buses')
-    .delete()
-    .eq('driver_id', driverId);
-  if (liveErr) {
-    console.warn('Supabase live_buses delete error:', liveErr.message);
+  if (!supabase || !isSupabaseActiveNow()) return;
+  const trimmed = String(driverId || '').trim();
+  const variants = Array.from(
+    new Set([trimmed, trimmed.toUpperCase(), trimmed.toLowerCase()].filter(Boolean))
+  );
+  if (variants.length === 0) return;
+  try {
+    const { error: driverErr } = await supabase
+      .from('drivers')
+      .delete()
+      .in('driver_id', variants);
+    if (driverErr) {
+      if (markSupabaseUnavailableIfNetworkError(driverErr)) return;
+      console.warn('Supabase drivers delete error:', driverErr.message);
+    }
+    if (!isSupabaseActiveNow()) return;
+    const { error: liveErr } = await supabase
+      .from('live_buses')
+      .delete()
+      .in('driver_id', variants);
+    if (liveErr && !markSupabaseUnavailableIfNetworkError(liveErr)) {
+      console.warn('Supabase live_buses delete error:', liveErr.message);
+    }
+  } catch (err) {
+    markSupabaseUnavailableIfNetworkError(err);
   }
 }
 
 async function syncLiveBusToSupabase(bus: LiveBus) {
-  if (!supabase) return;
-  const { error } = await supabase.from('live_buses').upsert({
-    driver_id: bus.driverId,
-    driver_name: bus.driverName,
-    bus_no: bus.busNo,
-    start_point: bus.startPoint,
-    end_point: bus.endPoint,
-    route_stops: bus.routeStops,
-    lat: bus.lat,
-    lng: bus.lng,
-    heading: bus.heading,
-    speed_kmh: bus.speedKmh,
-    direction_text: bus.directionText,
-    bus_status: bus.busStatus,
-    status_note: bus.statusNote || '',
-    route_coordinates: bus.routeCoordinates || [],
-    is_active: true,
-    updated_at: new Date(bus.updatedAt).toISOString(),
-  });
-  if (error) {
-    console.warn('Supabase live_buses upsert error:', error.message);
+  if (!supabase || !isSupabaseActiveNow()) return;
+  try {
+    const { error } = await supabase.from('live_buses').upsert({
+      driver_id: bus.driverId,
+      driver_name: bus.driverName,
+      bus_no: bus.busNo,
+      start_point: bus.startPoint,
+      end_point: bus.endPoint,
+      route_stops: bus.routeStops,
+      lat: bus.lat,
+      lng: bus.lng,
+      heading: bus.heading,
+      speed_kmh: bus.speedKmh,
+      direction_text: bus.directionText,
+      bus_status: bus.busStatus,
+      status_note: bus.statusNote || '',
+      route_coordinates: bus.routeCoordinates || [],
+      is_active: true,
+      updated_at: new Date(bus.updatedAt).toISOString(),
+    });
+    if (error && !markSupabaseUnavailableIfNetworkError(error)) {
+      console.warn('Supabase live_buses upsert error:', error.message);
+    }
+  } catch (err) {
+    markSupabaseUnavailableIfNetworkError(err);
   }
 }
 
 async function stopLiveBusInSupabase(driverId: string) {
-  if (!supabase) return;
-  const { error } = await supabase
-    .from('live_buses')
-    .update({ is_active: false, updated_at: new Date().toISOString() })
-    .eq('driver_id', driverId);
-  if (error) {
-    console.warn('Supabase live_buses stop error:', error.message);
+  if (!supabase || !isSupabaseActiveNow()) return;
+  try {
+    const { error } = await supabase
+      .from('live_buses')
+      .update({ is_active: false, updated_at: new Date().toISOString() })
+      .eq('driver_id', driverId);
+    if (error && !markSupabaseUnavailableIfNetworkError(error)) {
+      console.warn('Supabase live_buses stop error:', error.message);
+    }
+  } catch (err) {
+    markSupabaseUnavailableIfNetworkError(err);
   }
 }
 
@@ -556,15 +661,19 @@ async function bootstrap() {
   let supabaseTablesReady = false;
   let supabaseStatusMessage: string | null = null;
 
-  // Load initial timings & live buses from Supabase if configured
-  if (supabase) {
+  // Load initial timings & live buses from Supabase if configured & reachable
+  if (supabase && isSupabaseActiveNow()) {
     try {
       const { data, error: timingsError } = await supabase
         .from('bus_timings')
         .select('*');
       if (timingsError) {
         supabaseStatusMessage = timingsError.message;
-        console.warn('Supabase bus_timings check:', timingsError.message);
+        if (markSupabaseUnavailableIfNetworkError(timingsError)) {
+          supabaseStatusMessage = 'Local store active (Supabase unreachable)';
+        } else {
+          console.warn('Supabase bus_timings check:', timingsError.message);
+        }
       } else {
         supabaseTablesReady = true;
         if (data && data.length > 0) {
@@ -588,85 +697,95 @@ async function bootstrap() {
         }
       }
 
-      const { data: driverRows, error: driversError } = await supabase
-        .from('drivers')
-        .select('*');
-      if (!driversError && driverRows) {
-        if (driverRows.length > 0) {
-          const previousLocalMap = new Map(
-            store.drivers.map((drv) => [drv.driverId.toUpperCase(), drv])
-          );
-          store.drivers = driverRows.map((d) => {
-            const idNorm = String(d.driver_id || '').trim().toUpperCase();
-            const existingLocal = previousLocalMap.get(idNorm);
-            const resolvedStatus =
-              d.status !== undefined && d.status !== null
-                ? normalizeDriverStatus(d.status)
-                : existingLocal
-                ? existingLocal.status
-                : 'pending';
-            return normalizeDriverAccount({
-              driverId: idNorm,
-              name: d.name,
-              busNo: d.bus_no,
-              pin: d.pin,
-              licenseNumber: d.license_number ?? existingLocal?.licenseNumber ?? '',
-              licenseImage: d.license_image ?? existingLocal?.licenseImage ?? '',
-              status: resolvedStatus,
-              createdAt: d.created_at
-                ? new Date(String(d.created_at)).getTime()
-                : existingLocal?.createdAt ?? Date.now(),
-              reviewedAt: d.reviewed_at
-                ? new Date(String(d.reviewed_at)).getTime()
-                : existingLocal?.reviewedAt ?? null,
+      if (isSupabaseActiveNow()) {
+        const { data: driverRows, error: driversError } = await supabase
+          .from('drivers')
+          .select('*');
+        if (driversError) {
+          markSupabaseUnavailableIfNetworkError(driversError);
+        } else if (driverRows) {
+          if (driverRows.length > 0) {
+            const previousLocalMap = new Map(
+              store.drivers.map((drv) => [drv.driverId.toUpperCase(), drv])
+            );
+            store.drivers = driverRows.map((d) => {
+              const idNorm = String(d.driver_id || '').trim().toUpperCase();
+              const existingLocal = previousLocalMap.get(idNorm);
+              const resolvedStatus =
+                d.status !== undefined && d.status !== null
+                  ? normalizeDriverStatus(d.status)
+                  : existingLocal
+                  ? existingLocal.status
+                  : 'pending';
+              return normalizeDriverAccount({
+                driverId: idNorm,
+                name: d.name,
+                busNo: d.bus_no,
+                phone: d.phone ?? existingLocal?.phone ?? '',
+                pin: d.pin,
+                licenseNumber: d.license_number ?? existingLocal?.licenseNumber ?? '',
+                licenseImage: d.license_image ?? existingLocal?.licenseImage ?? '',
+                status: resolvedStatus,
+                createdAt: d.created_at
+                  ? new Date(String(d.created_at)).getTime()
+                  : existingLocal?.createdAt ?? Date.now(),
+                reviewedAt: d.reviewed_at
+                  ? new Date(String(d.reviewed_at)).getTime()
+                  : existingLocal?.reviewedAt ?? null,
+              });
             });
-          });
-          saveStore(store);
-        } else {
-          for (const drv of store.drivers) {
-            await syncDriverToSupabase(drv);
+            saveStore(store);
+          } else {
+            for (const drv of store.drivers) {
+              await syncDriverToSupabase(drv);
+            }
           }
         }
       }
 
-      const { data: activeBuses, error: liveError } = await supabase
-        .from('live_buses')
-        .select('*')
-        .eq('is_active', true);
-      if (liveError) {
-        supabaseTablesReady = false;
-        supabaseStatusMessage = liveError.message;
-      } else if (activeBuses) {
-        for (const b of activeBuses) {
-          const updatedAtMs = b.updated_at
-            ? new Date(b.updated_at).getTime()
-            : Date.now();
-          const isFresh = Date.now() - updatedAtMs < 12000;
-          liveBuses.set(b.driver_id, {
-            driverId: b.driver_id,
-            driverName: b.driver_name,
-            busNo: b.bus_no,
-            startPoint: b.start_point,
-            endPoint: b.end_point,
-            routeStops: b.route_stops || [],
-            lat: b.lat,
-            lng: b.lng,
-            heading: b.heading,
-            speedKmh: isFresh ? Number(b.speed_kmh || 0) : 0,
-            directionText: b.direction_text || 'Active GPS signal',
-            busStatus: (b.bus_status as BusIncidentStatus) || 'Normal',
-            statusNote: b.status_note || '',
-            routeCoordinates: Array.isArray(b.route_coordinates)
-              ? b.route_coordinates
-              : [],
-            updatedAt: updatedAtMs,
-          });
+      if (isSupabaseActiveNow()) {
+        const { data: activeBuses, error: liveError } = await supabase
+          .from('live_buses')
+          .select('*')
+          .eq('is_active', true);
+        if (liveError) {
+          supabaseTablesReady = false;
+          supabaseStatusMessage = liveError.message;
+          markSupabaseUnavailableIfNetworkError(liveError);
+        } else if (activeBuses) {
+          for (const b of activeBuses) {
+            const updatedAtMs = b.updated_at
+              ? new Date(b.updated_at).getTime()
+              : Date.now();
+            const isFresh = Date.now() - updatedAtMs < 12000;
+            liveBuses.set(b.driver_id, {
+              driverId: b.driver_id,
+              driverName: b.driver_name,
+              busNo: b.bus_no,
+              startPoint: b.start_point,
+              endPoint: b.end_point,
+              routeStops: b.route_stops || [],
+              lat: b.lat,
+              lng: b.lng,
+              heading: b.heading,
+              speedKmh: isFresh ? Number(b.speed_kmh || 0) : 0,
+              directionText: b.direction_text || 'Active GPS signal',
+              busStatus: (b.bus_status as BusIncidentStatus) || 'Normal',
+              statusNote: b.status_note || '',
+              routeCoordinates: Array.isArray(b.route_coordinates)
+                ? b.route_coordinates
+                : [],
+              updatedAt: updatedAtMs,
+            });
+          }
         }
       }
     } catch (err) {
       supabaseStatusMessage =
         err instanceof Error ? err.message : 'Supabase connection error';
-      console.warn('Supabase bootstrap fallback to local store:', err);
+      if (!markSupabaseUnavailableIfNetworkError(err)) {
+        console.warn('Supabase bootstrap fallback to local store:', err);
+      }
     }
   }
 
@@ -709,20 +828,25 @@ async function bootstrap() {
     const localMatch = store.drivers.find(
       (d) => d.driverId.toUpperCase() === idNorm
     );
-    if (!supabase) return localMatch;
+    if (!supabase || !isSupabaseActiveNow()) return localMatch;
     try {
       const { data, error } = await supabase
         .from('drivers')
         .select('*')
         .eq('driver_id', idNorm)
         .maybeSingle();
-      if (error || !data) {
+      if (error) {
+        markSupabaseUnavailableIfNetworkError(error);
+        return localMatch;
+      }
+      if (!data) {
         return localMatch;
       }
       const hydrated = normalizeDriverAccount({
         driverId: data.driver_id,
         name: data.name,
         busNo: data.bus_no,
+        phone: data.phone ?? localMatch?.phone ?? '',
         pin: data.pin,
         licenseNumber: data.license_number ?? localMatch?.licenseNumber ?? '',
         licenseImage: data.license_image ?? localMatch?.licenseImage ?? '',
@@ -747,7 +871,8 @@ async function bootstrap() {
       }
       saveStore(store);
       return hydrated;
-    } catch {
+    } catch (err) {
+      markSupabaseUnavailableIfNetworkError(err);
       return localMatch;
     }
   }
@@ -896,6 +1021,214 @@ async function bootstrap() {
     saveStore(store);
   }
 
+  const STOPPED_ALERT_THRESHOLD_MS = 5 * 60 * 1000;
+  const stationaryAnchors = new Map<
+    string,
+    {
+      lat: number;
+      lng: number;
+      stoppedSince: number;
+      place?: string;
+      lastGeocodeAt?: number;
+    }
+  >();
+  const geocodePlaceCache = new Map<string, string>();
+  let lastBroadcastStoppedKey = '';
+
+  async function resolvePlaceNameServer(lat: number, lng: number): Promise<string> {
+    const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
+    const cached = geocodePlaceCache.get(cacheKey);
+    if (cached) return cached;
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4500);
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+          lat
+        )}&lon=${encodeURIComponent(lng)}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'MyBusTransitTracker/1.0',
+          },
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timeoutId);
+      if (res.ok) {
+        const data = (await res.json()) as {
+          address?: Record<string, string>;
+          display_name?: string;
+        };
+        const addr = data.address || {};
+        const parts = [
+          addr.neighbourhood ||
+            addr.suburb ||
+            addr.road ||
+            addr.village ||
+            addr.hamlet,
+          addr.city || addr.town || addr.county || addr.state_district,
+        ].filter(Boolean);
+        const resolved =
+          parts.length > 0
+            ? parts.join(', ')
+            : data.display_name?.split(',').slice(0, 2).join(',').trim() ||
+              cacheKey;
+        geocodePlaceCache.set(cacheKey, resolved);
+        return resolved;
+      }
+    } catch {
+      // Fallback to coordinate label
+    }
+    return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+  }
+
+  function advancePositionAlongHeading(
+    lat: number,
+    lng: number,
+    headingDeg: number,
+    distanceMeters: number
+  ): { lat: number; lng: number } {
+    const R = 6371000;
+    const brng = (headingDeg * Math.PI) / 180;
+    const phi1 = (lat * Math.PI) / 180;
+    const lambda1 = (lng * Math.PI) / 180;
+    const delta = distanceMeters / R;
+    const phi2 = Math.asin(
+      Math.sin(phi1) * Math.cos(delta) +
+        Math.cos(phi1) * Math.sin(delta) * Math.cos(brng)
+    );
+    const lambda2 =
+      lambda1 +
+      Math.atan2(
+        Math.sin(brng) * Math.sin(delta) * Math.cos(phi1),
+        Math.cos(delta) - Math.sin(phi1) * Math.sin(phi2)
+      );
+    return {
+      lat: (phi2 * 180) / Math.PI,
+      lng: (((lambda2 * 180) / Math.PI + 540) % 360) - 180,
+    };
+  }
+
+  function advanceAlongRoutePolyline(
+    lat: number,
+    lng: number,
+    routeCoords: [number, number][] | undefined,
+    fallbackHeading: number | null,
+    distanceMeters: number
+  ): { lat: number; lng: number; heading: number | null } {
+    if (routeCoords && routeCoords.length >= 2) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < routeCoords.length; i++) {
+        const d = haversineMeters(lat, lng, routeCoords[i][0], routeCoords[i][1]);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      if (bestDist <= 350 && bestIdx < routeCoords.length - 1) {
+        let curLat = lat;
+        let curLng = lng;
+        let remaining = distanceMeters;
+        let idx = bestIdx;
+        let lastSegHeading = computeBearing(
+          routeCoords[idx][0],
+          routeCoords[idx][1],
+          routeCoords[idx + 1][0],
+          routeCoords[idx + 1][1]
+        );
+        while (remaining > 0 && idx < routeCoords.length - 1) {
+          const nextPt = routeCoords[idx + 1];
+          const segDist = haversineMeters(curLat, curLng, nextPt[0], nextPt[1]);
+          lastSegHeading = computeBearing(curLat, curLng, nextPt[0], nextPt[1]);
+          if (segDist <= 0.5) {
+            curLat = nextPt[0];
+            curLng = nextPt[1];
+            idx += 1;
+            continue;
+          }
+          if (remaining < segDist) {
+            const ratio = remaining / segDist;
+            return {
+              lat: curLat + (nextPt[0] - curLat) * ratio,
+              lng: curLng + (nextPt[1] - curLng) * ratio,
+              heading: lastSegHeading,
+            };
+          }
+          remaining -= segDist;
+          curLat = nextPt[0];
+          curLng = nextPt[1];
+          idx += 1;
+        }
+        return { lat: curLat, lng: curLng, heading: lastSegHeading };
+      }
+    }
+    if (fallbackHeading !== null && !Number.isNaN(fallbackHeading)) {
+      const next = advancePositionAlongHeading(
+        lat,
+        lng,
+        fallbackHeading,
+        distanceMeters
+      );
+      return { ...next, heading: fallbackHeading };
+    }
+    return { lat, lng, heading: fallbackHeading };
+  }
+
+  function getActiveStoppedAlerts(): StoppedBusAlert[] {
+    const now = Date.now();
+    const alerts: StoppedBusAlert[] = [];
+    for (const bus of liveBuses.values()) {
+      const anchor = stationaryAnchors.get(bus.driverId);
+      if (!anchor) continue;
+      // Only flag genuinely stopped buses (speed < 4 km/h)
+      if (bus.speedKmh >= 4) continue;
+      const stoppedMs = now - anchor.stoppedSince;
+      if (stoppedMs < STOPPED_ALERT_THRESHOLD_MS) continue;
+      const driverRec = store.drivers.find(
+        (d) => d.driverId.toUpperCase() === bus.driverId.toUpperCase()
+      );
+      alerts.push({
+        driverId: bus.driverId,
+        driverName: bus.driverName,
+        driverPhone: driverRec?.phone || bus.driverPhone || '',
+        busNo: bus.busNo,
+        place:
+          anchor.place ||
+          bus.stoppedPlace ||
+          `${bus.lat.toFixed(4)}, ${bus.lng.toFixed(4)}`,
+        lat: bus.lat,
+        lng: bus.lng,
+        stoppedSince: anchor.stoppedSince,
+        stoppedMinutes: Math.max(5, Math.floor(stoppedMs / 60000)),
+        startPoint: bus.startPoint,
+        endPoint: bus.endPoint,
+        busStatus: bus.busStatus,
+        statusNote: bus.statusNote,
+      });
+    }
+    return alerts.sort((a, b) => b.stoppedMinutes - a.stoppedMinutes);
+  }
+
+  function broadcastStoppedAlertsToAdmins(force = false) {
+    const alerts = getActiveStoppedAlerts();
+    const key = alerts
+      .map(
+        (a) => `${a.driverId}:${a.stoppedMinutes}:${a.place}:${a.busStatus}`
+      )
+      .join('|');
+    if (!force && key === lastBroadcastStoppedKey) return;
+    lastBroadcastStoppedKey = key;
+    const payload = JSON.stringify({ type: 'admin:stopped_alerts', alerts });
+    for (const c of clients) {
+      if (c.ws.readyState === WebSocket.OPEN && c.role === 'admin') {
+        c.ws.send(payload);
+      }
+    }
+  }
+
   function upsertLiveBusLocation(input: {
     driverId: string;
     driverName: string;
@@ -916,6 +1249,32 @@ async function bootstrap() {
   }): LiveBus {
     const prev = liveBuses.get(input.driverId);
     const now = Date.now();
+    const driverAccount = store.drivers.find(
+      (d) => d.driverId.toUpperCase() === input.driverId.toUpperCase()
+    );
+
+    const accuracyMeters =
+      typeof input.accuracy === 'number' &&
+      Number.isFinite(input.accuracy) &&
+      input.accuracy > 0
+        ? input.accuracy
+        : null;
+
+    // Filter severe coarse Wi-Fi/IP jumps if a high-accuracy GPS fix arrived very recently
+    let resolvedLat = input.lat;
+    let resolvedLng = input.lng;
+    if (
+      prev &&
+      accuracyMeters !== null &&
+      accuracyMeters > 180 &&
+      prev.accuracy !== null &&
+      prev.accuracy !== undefined &&
+      prev.accuracy <= 50 &&
+      now - (prev.lastRealGpsAt ?? prev.updatedAt) < 20000
+    ) {
+      resolvedLat = prev.lat;
+      resolvedLng = prev.lng;
+    }
 
     let resolvedHeading =
       typeof input.heading === 'number' && !Number.isNaN(input.heading)
@@ -933,24 +1292,28 @@ async function bootstrap() {
       resolvedSpeedKmh = kmh < 1.5 ? 0 : Math.min(110, Math.round(kmh));
     }
 
-    const accuracyMeters =
-      typeof input.accuracy === 'number' &&
-      Number.isFinite(input.accuracy) &&
-      input.accuracy > 0
-        ? input.accuracy
-        : null;
-
     if (prev) {
-      const movedMeters = haversineMeters(prev.lat, prev.lng, input.lat, input.lng);
-      const dtSec = (now - prev.updatedAt) / 1000;
-      const minMoveThreshold = Math.max(12, (accuracyMeters ?? 15) * 0.5);
-      const accuracyAcceptable = accuracyMeters === null || accuracyMeters <= 45;
+      const lastRealTs = prev.lastRealGpsAt ?? prev.updatedAt;
+      const movedMeters = haversineMeters(
+        prev.lat,
+        prev.lng,
+        resolvedLat,
+        resolvedLng
+      );
+      const dtSec = (now - lastRealTs) / 1000;
+      const minMoveThreshold = Math.max(10, (accuracyMeters ?? 15) * 0.45);
+      const accuracyAcceptable = accuracyMeters === null || accuracyMeters <= 65;
 
       if (movedMeters > minMoveThreshold && accuracyAcceptable) {
         if (resolvedHeading === null) {
-          resolvedHeading = computeBearing(prev.lat, prev.lng, input.lat, input.lng);
+          resolvedHeading = computeBearing(
+            prev.lat,
+            prev.lng,
+            resolvedLat,
+            resolvedLng
+          );
         }
-        if (!hasExplicitSpeed && dtSec >= 2) {
+        if (!hasExplicitSpeed && dtSec >= 1.5) {
           const estimatedKmh = Math.round((movedMeters / dtSec) * 3.6);
           if (estimatedKmh >= 2 && estimatedKmh <= 105) {
             resolvedSpeedKmh = estimatedKmh;
@@ -959,6 +1322,26 @@ async function bootstrap() {
       } else if (resolvedHeading === null) {
         resolvedHeading = prev.heading;
       }
+    }
+
+    const lastMovingSpeedKmh =
+      resolvedSpeedKmh >= 4
+        ? resolvedSpeedKmh
+        : prev?.lastMovingSpeedKmh ?? 0;
+
+    // Stationary anchor tracking for > 5 min stopped-bus alerts
+    const prevAnchor = stationaryAnchors.get(input.driverId);
+    const distFromAnchor = prevAnchor
+      ? haversineMeters(prevAnchor.lat, prevAnchor.lng, resolvedLat, resolvedLng)
+      : 0;
+    let activeAnchor = prevAnchor;
+    if (!activeAnchor || resolvedSpeedKmh >= 5 || distFromAnchor >= 45) {
+      activeAnchor = {
+        lat: resolvedLat,
+        lng: resolvedLng,
+        stoppedSince: now,
+      };
+      stationaryAnchors.set(input.driverId, activeAnchor);
     }
 
     const cardinal = bearingToCardinal(resolvedHeading);
@@ -991,21 +1374,27 @@ async function bootstrap() {
     const updated: LiveBus = {
       driverId: input.driverId,
       driverName: input.driverName,
+      driverPhone: driverAccount?.phone || prev?.driverPhone || '',
       busNo: input.busNo,
       startPoint: input.startPoint,
       endPoint: input.endPoint,
       routeStops: input.routeStops,
       departureTime: resolvedDepTime,
       reachingTime: resolvedReachTime,
-      lat: input.lat,
-      lng: input.lng,
+      lat: resolvedLat,
+      lng: resolvedLng,
       heading: resolvedHeading,
       speedKmh: resolvedSpeedKmh,
+      lastMovingSpeedKmh,
+      accuracy: accuracyMeters,
       directionText,
       busStatus: resolvedStatus,
       statusNote: resolvedNote,
       routeCoordinates: resolvedCoords,
       updatedAt: now,
+      lastRealGpsAt: now,
+      stoppedSince: activeAnchor.stoppedSince,
+      stoppedPlace: activeAnchor.place,
     };
 
     liveBuses.set(input.driverId, updated);
@@ -1029,6 +1418,7 @@ async function bootstrap() {
     void syncLiveBusToSupabase(updated);
     broadcast({ type: 'bus:update', bus: updated });
     broadcastStats();
+    broadcastStoppedAlertsToAdmins();
     void evaluateStopAlertsForBus(updated);
     return updated;
   }
@@ -1309,6 +1699,7 @@ async function bootstrap() {
   ) {
     const activeBus = liveBuses.get(driverId);
     const existed = liveBuses.delete(driverId);
+    stationaryAnchors.delete(driverId);
     for (const alert of stopAlerts.values()) {
       if (alert.driverId === driverId) {
         alert.notified = false;
@@ -1321,6 +1712,7 @@ async function bootstrap() {
       void stopLiveBusInSupabase(driverId);
       broadcast({ type: 'bus:removed', driverId });
       broadcastStats();
+      broadcastStoppedAlertsToAdmins(true);
     }
     if (forcedByAdmin) {
       for (const c of clients) {
@@ -1377,6 +1769,7 @@ async function bootstrap() {
         timings: store.timings,
         liveBuses: Array.from(liveBuses.values()),
         stats: getStats(),
+        stoppedAlerts: role === 'admin' ? getActiveStoppedAlerts() : undefined,
       })
     );
     broadcastStats();
@@ -1665,6 +2058,7 @@ async function bootstrap() {
         driverId: found.driverId,
         name: found.name,
         busNo: found.busNo,
+        phone: found.phone || '',
         licenseNumber: found.licenseNumber,
         status: found.status,
       },
@@ -1674,19 +2068,29 @@ async function bootstrap() {
   });
 
   app.post('/api/driver/register', (req, res) => {
-    const { driverId, name, busNo, pin, licenseNumber, licenseImage } =
+    const { driverId, name, busNo, phone, pin, licenseNumber, licenseImage } =
       req.body || {};
     const idNorm = String(driverId || '').trim().toUpperCase();
     const nameNorm = String(name || '').trim();
     const busNorm = String(busNo || '').trim().toUpperCase();
+    const phoneNorm = String(phone || '').trim();
+    const phoneDigits = phoneNorm.replace(/\D/g, '');
     const pinNorm = String(pin || '').trim();
     const licenseNorm = String(licenseNumber || '').trim().toUpperCase();
     const sanitizedImg = sanitizeLicenseImage(licenseImage);
 
-    if (!idNorm || !nameNorm || !busNorm || pinNorm.length < 4 || licenseNorm.length < 4) {
+    if (
+      !idNorm ||
+      !nameNorm ||
+      !busNorm ||
+      phoneDigits.length < 10 ||
+      phoneDigits.length > 15 ||
+      pinNorm.length < 4 ||
+      licenseNorm.length < 4
+    ) {
       res.status(400).json({
         error:
-          'Driver ID, full name, Bus No., Driving Licence No., and a 4+ digit PIN are required.',
+          'Driver ID, full name, Bus No., valid 10-digit Mobile Number, Driving Licence No., and a 4+ digit PIN are required.',
       });
       return;
     }
@@ -1706,6 +2110,7 @@ async function bootstrap() {
       driverId: idNorm,
       name: nameNorm,
       busNo: busNorm,
+      phone: phoneNorm,
       pin: hashPin(pinNorm),
       licenseNumber: licenseNorm,
       licenseImage: sanitizedImg,
@@ -1961,6 +2366,10 @@ async function bootstrap() {
     res.json({ stats: getStats() });
   });
 
+  app.get('/api/admin/stopped-alerts', requireAdmin, (_req, res) => {
+    res.json({ alerts: getActiveStoppedAlerts() });
+  });
+
   app.get('/api/admin/drivers', requireAdmin, (_req, res) => {
     const sorted = [...store.drivers]
       .sort((a, b) => b.createdAt - a.createdAt)
@@ -1990,24 +2399,33 @@ async function bootstrap() {
     res.json({ ok: true, driver: toPublicDriver(updated) });
   });
 
-  app.post('/api/admin/drivers/:driverId/reject', requireAdmin, (req, res) => {
-    const idNorm = String(req.params.driverId || '').trim().toUpperCase();
+  async function purgeDriverCompletely(
+    idNorm: string
+  ): Promise<DriverAccount | null> {
     const idx = store.drivers.findIndex(
       (d) => d.driverId.toUpperCase() === idNorm
     );
     if (idx === -1) {
-      res.status(404).json({ error: 'Driver not found.' });
-      return;
+      return null;
     }
-    const updated: DriverAccount = {
-      ...store.drivers[idx],
-      status: 'rejected',
-      reviewedAt: Date.now(),
-    };
-    store.drivers[idx] = updated;
+
+    const [removedDriver] = store.drivers.splice(idx, 1);
+    store.punctualityLogs = store.punctualityLogs.filter(
+      (log) => log.driverId.toUpperCase() !== idNorm
+    );
+    store.completedTours = store.completedTours.filter(
+      (tour) => tour.driverId.toUpperCase() !== idNorm
+    );
     saveStore(store);
-    void syncDriverToSupabase(updated);
-    removeLiveBus(updated.driverId, true);
+
+    removeLiveBus(removedDriver.driverId, true, false);
+
+    for (const [alertKey, alert] of stopAlerts.entries()) {
+      if (alert.driverId.toUpperCase() === idNorm) {
+        stopAlerts.delete(alertKey);
+      }
+    }
+
     for (const c of clients) {
       if (
         c.role === 'driver' &&
@@ -2015,12 +2433,49 @@ async function bootstrap() {
           c.authenticatedDriverId === idNorm)
       ) {
         c.authenticatedDriverId = undefined;
+        c.driverId = undefined;
+        if (c.ws.readyState === WebSocket.OPEN) {
+          c.ws.send(
+            JSON.stringify({
+              type: 'driver:force_stopped',
+              reason: 'Your driver registration was removed by an administrator.',
+            })
+          );
+        }
       }
     }
-    broadcast({ type: 'drivers:updated' });
+
+    await deleteDriverInSupabase(removedDriver.driverId);
+
+    broadcast({
+      type: 'drivers:updated',
+      removedDriverId: removedDriver.driverId,
+    });
     broadcastStats();
-    res.json({ ok: true, driver: toPublicDriver(updated) });
-  });
+    return removedDriver;
+  }
+
+  app.post(
+    '/api/admin/drivers/:driverId/reject',
+    requireAdmin,
+    async (req, res) => {
+      const idNorm = String(req.params.driverId || '').trim().toUpperCase();
+      if (!idNorm || idNorm.length > 64) {
+        res.status(400).json({ error: 'Valid Driver ID is required.' });
+        return;
+      }
+      const removedDriver = await purgeDriverCompletely(idNorm);
+      if (!removedDriver) {
+        res.status(404).json({ error: 'Driver not found.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        rejected: true,
+        deletedDriverId: removedDriver.driverId,
+      });
+    }
+  );
 
   app.get('/api/admin/performance', requireAdmin, (req, res) => {
     const rawDays = Number(req.query.days);
@@ -2174,52 +2629,19 @@ async function bootstrap() {
     });
   });
 
-  app.delete('/api/admin/drivers/:driverId', requireAdmin, (req, res) => {
+  app.delete('/api/admin/drivers/:driverId', requireAdmin, async (req, res) => {
     const idNorm = String(req.params.driverId || '').trim().toUpperCase();
     if (!idNorm || idNorm.length > 64) {
       res.status(400).json({ error: 'Valid Driver ID is required.' });
       return;
     }
 
-    const idx = store.drivers.findIndex(
-      (d) => d.driverId.toUpperCase() === idNorm
-    );
-    if (idx === -1) {
+    const removedDriver = await purgeDriverCompletely(idNorm);
+    if (!removedDriver) {
       res.status(404).json({ error: 'Driver not found.' });
       return;
     }
 
-    const [removedDriver] = store.drivers.splice(idx, 1);
-    store.punctualityLogs = store.punctualityLogs.filter(
-      (log) => log.driverId.toUpperCase() !== idNorm
-    );
-    store.completedTours = store.completedTours.filter(
-      (tour) => tour.driverId.toUpperCase() !== idNorm
-    );
-    saveStore(store);
-    void deleteDriverInSupabase(removedDriver.driverId);
-
-    removeLiveBus(removedDriver.driverId, true, false);
-
-    for (const [alertKey, alert] of stopAlerts.entries()) {
-      if (alert.driverId.toUpperCase() === idNorm) {
-        stopAlerts.delete(alertKey);
-      }
-    }
-
-    for (const c of clients) {
-      if (
-        c.role === 'driver' &&
-        (c.driverId?.toUpperCase() === idNorm ||
-          c.authenticatedDriverId === idNorm)
-      ) {
-        c.authenticatedDriverId = undefined;
-        c.driverId = undefined;
-      }
-    }
-
-    broadcast({ type: 'drivers:updated' });
-    broadcastStats();
     res.json({ ok: true, deletedDriverId: removedDriver.driverId });
   });
 
@@ -2422,24 +2844,84 @@ export class ErrorOverlay extends HTMLElement {
     });
   }
 
-  // Decay stale speed to 0 km/h when a bus hasn't reported movement in >= 12s
+  // Low-network speed preservation + >5min stopped bus place resolution
   setInterval(() => {
-    const now = Date.now();
-    for (const [driverId, bus] of liveBuses.entries()) {
-      if (bus.speedKmh > 0 && now - bus.updatedAt >= 12000) {
-        const updatedBus: LiveBus = {
-          ...bus,
-          speedKmh: 0,
-          directionText: bus.endPoint
-            ? `Stationary · Toward ${bus.endPoint}`
-            : 'Stationary',
-        };
-        liveBuses.set(driverId, updatedBus);
-        void syncLiveBusToSupabase(updatedBus);
-        broadcast({ type: 'bus:update', bus: updatedBus });
+    void (async () => {
+      const now = Date.now();
+      for (const [driverId, bus] of liveBuses.entries()) {
+        const lastRealGps = bus.lastRealGpsAt ?? bus.updatedAt;
+        const sinceRealMs = now - lastRealGps;
+        const recordedMovingSpeed =
+          bus.speedKmh >= 4 ? bus.speedKmh : bus.lastMovingSpeedKmh ?? 0;
+
+        // If the bus was actively moving and entered a low-network area (packet gap >= 4.5s up to 10 min),
+        // preserve recorded speed and smoothly project coordinates along route or heading so bus never stops.
+        if (bus.speedKmh >= 4 && sinceRealMs >= 4500 && sinceRealMs <= 10 * 60 * 1000) {
+          const dtSec = Math.min(12, Math.max(1, (now - bus.updatedAt) / 1000));
+          const stepMeters = (recordedMovingSpeed / 3.6) * dtSec;
+          const projected = advanceAlongRoutePolyline(
+            bus.lat,
+            bus.lng,
+            bus.routeCoordinates,
+            bus.heading,
+            stepMeters
+          );
+          const headingText =
+            projected.heading !== null
+              ? `Moving ${bearingToCardinal(projected.heading)} (${Math.round(
+                  projected.heading
+                )}°)${bus.endPoint ? ` toward ${bus.endPoint}` : ''}`
+              : bus.directionText;
+          const projectedBus: LiveBus = {
+            ...bus,
+            lat: projected.lat,
+            lng: projected.lng,
+            heading: projected.heading,
+            speedKmh: recordedMovingSpeed,
+            directionText: headingText,
+            updatedAt: now,
+          };
+          liveBuses.set(driverId, projectedBus);
+          stationaryAnchors.set(driverId, {
+            lat: projected.lat,
+            lng: projected.lng,
+            stoppedSince: now,
+          });
+          broadcast({ type: 'bus:update', bus: projectedBus });
+          continue;
+        }
+
+        // Check if genuinely stationary for >= 5 minutes
+        if (bus.speedKmh < 4) {
+          let anchor = stationaryAnchors.get(driverId);
+          if (!anchor) {
+            anchor = {
+              lat: bus.lat,
+              lng: bus.lng,
+              stoppedSince: lastRealGps,
+            };
+            stationaryAnchors.set(driverId, anchor);
+          }
+          const stoppedMs = now - anchor.stoppedSince;
+          if (
+            stoppedMs >= STOPPED_ALERT_THRESHOLD_MS &&
+            (!anchor.place || now - (anchor.lastGeocodeAt ?? 0) > 120000)
+          ) {
+            anchor.lastGeocodeAt = now;
+            anchor.place = await resolvePlaceNameServer(bus.lat, bus.lng);
+            const updatedBus: LiveBus = {
+              ...bus,
+              stoppedSince: anchor.stoppedSince,
+              stoppedPlace: anchor.place,
+            };
+            liveBuses.set(driverId, updatedBus);
+            broadcast({ type: 'bus:update', bus: updatedBus });
+          }
+        }
       }
-    }
-  }, 8000);
+      broadcastStoppedAlertsToAdmins();
+    })();
+  }, 6000);
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`My Bus server running on http://0.0.0.0:${PORT}`);

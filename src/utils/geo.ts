@@ -232,3 +232,141 @@ export async function fetchRoadRouteInfo(
     return null;
   }
 }
+
+export function advanceAlongHeading(
+  lat: number,
+  lng: number,
+  headingDeg: number,
+  distanceKm: number
+): { lat: number; lng: number } {
+  if (distanceKm <= 0) return { lat, lng };
+  const R = 6371;
+  const bearing = (headingDeg * Math.PI) / 180;
+  const phi1 = (lat * Math.PI) / 180;
+  const lambda1 = (lng * Math.PI) / 180;
+  const delta = distanceKm / R;
+
+  const sinPhi2 =
+    Math.sin(phi1) * Math.cos(delta) +
+    Math.cos(phi1) * Math.sin(delta) * Math.cos(bearing);
+  const phi2 = Math.asin(Math.max(-1, Math.min(1, sinPhi2)));
+  const y = Math.sin(bearing) * Math.sin(delta) * Math.cos(phi1);
+  const x = Math.cos(delta) - Math.sin(phi1) * Math.sin(phi2);
+  const lambda2 = lambda1 + Math.atan2(y, x);
+
+  return {
+    lat: (phi2 * 180) / Math.PI,
+    lng: (lambda2 * 180) / Math.PI,
+  };
+}
+
+function angleDiffDeg(a: number, b: number): number {
+  const d = Math.abs((((a - b) % 360) + 540) % 360 - 180);
+  return d;
+}
+
+export function projectBusPosition(params: {
+  lat: number;
+  lng: number;
+  heading: number | null;
+  speedKmh: number;
+  elapsedMs: number;
+  routeCoordinates?: [number, number][];
+}): { lat: number; lng: number; heading: number | null } {
+  const { lat, lng, heading, speedKmh, elapsedMs, routeCoordinates } = params;
+  if (speedKmh < 4 || elapsedMs <= 0) {
+    return { lat, lng, heading };
+  }
+
+  const cappedMs = Math.min(elapsedMs, 10 * 60 * 1000);
+  const effectiveSpeed = Math.min(speedKmh, 100);
+  const distanceKm = (effectiveSpeed / 3.6) * (cappedMs / 1000) / 1000;
+  if (distanceKm <= 0.0001) {
+    return { lat, lng, heading };
+  }
+
+  if (routeCoordinates && routeCoordinates.length >= 2) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < routeCoordinates.length; i++) {
+      const d = haversineDistanceKm(
+        lat,
+        lng,
+        routeCoordinates[i][0],
+        routeCoordinates[i][1]
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+
+    if (bestDist <= 1.5) {
+      let stepDir = 1;
+      if (
+        heading !== null &&
+        bestIdx > 0 &&
+        bestIdx < routeCoordinates.length - 1
+      ) {
+        const fwdBearing = calculateBearing(
+          routeCoordinates[bestIdx][0],
+          routeCoordinates[bestIdx][1],
+          routeCoordinates[bestIdx + 1][0],
+          routeCoordinates[bestIdx + 1][1]
+        );
+        const bwdBearing = calculateBearing(
+          routeCoordinates[bestIdx][0],
+          routeCoordinates[bestIdx][1],
+          routeCoordinates[bestIdx - 1][0],
+          routeCoordinates[bestIdx - 1][1]
+        );
+        if (angleDiffDeg(bwdBearing, heading) + 25 < angleDiffDeg(fwdBearing, heading)) {
+          stepDir = -1;
+        }
+      } else if (bestIdx === routeCoordinates.length - 1) {
+        stepDir = -1;
+      }
+
+      let remaining = distanceKm;
+      let curLat = lat;
+      let curLng = lng;
+      let curHeading = heading;
+      let idx = bestIdx;
+
+      while (remaining > 0 && idx >= 0 && idx < routeCoordinates.length) {
+        const nextIdx = idx + stepDir;
+        if (nextIdx < 0 || nextIdx >= routeCoordinates.length) {
+          break;
+        }
+        const target = routeCoordinates[nextIdx];
+        const segDist = haversineDistanceKm(curLat, curLng, target[0], target[1]);
+        if (segDist <= 0.0005) {
+          idx = nextIdx;
+          continue;
+        }
+        curHeading = calculateBearing(curLat, curLng, target[0], target[1]);
+        if (remaining >= segDist) {
+          remaining -= segDist;
+          curLat = target[0];
+          curLng = target[1];
+          idx = nextIdx;
+        } else {
+          const ratio = remaining / segDist;
+          curLat = curLat + (target[0] - curLat) * ratio;
+          curLng = curLng + (target[1] - curLng) * ratio;
+          remaining = 0;
+        }
+      }
+
+      return { lat: curLat, lng: curLng, heading: curHeading };
+    }
+  }
+
+  if (heading !== null && !Number.isNaN(heading)) {
+    const next = advanceAlongHeading(lat, lng, heading, distanceKm);
+    return { lat: next.lat, lng: next.lng, heading };
+  }
+
+  return { lat, lng, heading };
+}
+

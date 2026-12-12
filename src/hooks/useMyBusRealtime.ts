@@ -6,6 +6,7 @@ import {
   BusTiming,
   FleetStats,
   LiveBus,
+  StoppedBusAlert,
 } from '../types';
 
 export interface BusApproachingEventPayload {
@@ -15,12 +16,32 @@ export interface BusApproachingEventPayload {
   tag: string;
 }
 
+export interface DriverLocationSendPayload {
+  driverId: string;
+  driverName: string;
+  busNo: string;
+  startPoint: string;
+  endPoint: string;
+  routeStops: string[];
+  departureTime?: string;
+  reachingTime?: string;
+  lat: number;
+  lng: number;
+  heading: number | null;
+  speedMs: number | null;
+  accuracy?: number | null;
+  busStatus?: BusIncidentStatus;
+  statusNote?: string;
+  routeCoordinates?: [number, number][];
+}
+
 interface UseMyBusRealtimeOptions {
   role: 'user' | 'driver' | 'admin';
   driverId?: string;
   driverToken?: string | null;
+  adminToken?: string | null;
   onForceStopped?: (reason: string) => void;
-  onDriversUpdated?: () => void;
+  onDriversUpdated?: (removedDriverId?: string) => void;
   onToursUpdated?: () => void;
   onBusApproaching?: (payload: BusApproachingEventPayload) => void;
 }
@@ -42,6 +63,7 @@ export function useMyBusRealtime({
   role,
   driverId,
   driverToken,
+  adminToken,
   onForceStopped,
   onDriversUpdated,
   onToursUpdated,
@@ -49,6 +71,7 @@ export function useMyBusRealtime({
 }: UseMyBusRealtimeOptions) {
   const [timings, setTimings] = useState<BusTiming[]>([]);
   const [liveBuses, setLiveBuses] = useState<LiveBus[]>([]);
+  const [stoppedAlerts, setStoppedAlerts] = useState<StoppedBusAlert[]>([]);
   const [stats, setStats] = useState<FleetStats>({
     activeUsers: 0,
     activeDrivers: 0,
@@ -63,6 +86,7 @@ export function useMyBusRealtime({
   const [connected, setConnected] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const pendingLocationRef = useRef<DriverLocationSendPayload | null>(null);
   const onForceStoppedRef = useRef(onForceStopped);
   onForceStoppedRef.current = onForceStopped;
   const onDriversUpdatedRef = useRef(onDriversUpdated);
@@ -71,6 +95,23 @@ export function useMyBusRealtime({
   onToursUpdatedRef.current = onToursUpdated;
   const onBusApproachingRef = useRef(onBusApproaching);
   onBusApproachingRef.current = onBusApproaching;
+
+  const fetchStoppedAlertsHttp = useCallback(async () => {
+    if (role !== 'admin' || !adminToken) return;
+    try {
+      const res = await fetch('/api/admin/stopped-alerts', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data.alerts)) {
+          setStoppedAlerts(data.alerts);
+        }
+      }
+    } catch {
+      // Handled gracefully
+    }
+  }, [role, adminToken]);
 
   const fetchInitialHttp = useCallback(async () => {
     try {
@@ -86,16 +127,58 @@ export function useMyBusRealtime({
         const bJson = await bRes.json();
         if (Array.isArray(bJson.liveBuses)) setLiveBuses(bJson.liveBuses);
       }
+      await fetchStoppedAlertsHttp();
     } catch {
       // Handled gracefully by WebSocket reconnect
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [fetchStoppedAlertsHttp]);
 
   useEffect(() => {
     void fetchInitialHttp();
   }, [fetchInitialHttp]);
+
+  const flushPendingLocation = useCallback(async () => {
+    const queued = pendingLocationRef.current;
+    if (!queued) return;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      try {
+        wsRef.current.send(
+          JSON.stringify({ type: 'driver:location', payload: queued })
+        );
+        pendingLocationRef.current = null;
+        return;
+      } catch {
+        // Fall through to HTTP fallback
+      }
+    }
+    if (driverToken && navigator.onLine !== false) {
+      try {
+        const res = await fetch('/api/driver/location', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${driverToken}`,
+          },
+          body: JSON.stringify(queued),
+        });
+        if (res.ok) {
+          pendingLocationRef.current = null;
+        }
+      } catch {
+        // Keep queued until connectivity returns
+      }
+    }
+  }, [driverToken]);
+
+  useEffect(() => {
+    const onOnline = () => {
+      void flushPendingLocation();
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+  }, [flushPendingLocation]);
 
   useEffect(() => {
     let closedByCleanup = false;
@@ -118,6 +201,7 @@ export function useMyBusRealtime({
         attempt = 0;
         setConnected(true);
         setLoading(false);
+        void flushPendingLocation();
       };
 
       ws.onmessage = (event) => {
@@ -127,6 +211,9 @@ export function useMyBusRealtime({
             if (Array.isArray(msg.timings)) setTimings(msg.timings);
             if (Array.isArray(msg.liveBuses)) setLiveBuses(msg.liveBuses);
             if (msg.stats) setStats(msg.stats);
+            if (Array.isArray(msg.stoppedAlerts)) {
+              setStoppedAlerts(msg.stoppedAlerts);
+            }
             setLoading(false);
           } else if (
             msg.type === 'timings:updated' &&
@@ -147,10 +234,19 @@ export function useMyBusRealtime({
             setLiveBuses((prev) =>
               prev.filter((b) => b.driverId !== msg.driverId)
             );
+          } else if (
+            msg.type === 'admin:stopped_alerts' &&
+            Array.isArray(msg.alerts)
+          ) {
+            setStoppedAlerts(msg.alerts);
           } else if (msg.type === 'stats:update' && msg.stats) {
             setStats(msg.stats);
           } else if (msg.type === 'drivers:updated') {
-            onDriversUpdatedRef.current?.();
+            onDriversUpdatedRef.current?.(
+              typeof msg.removedDriverId === 'string'
+                ? msg.removedDriverId
+                : undefined
+            );
           } else if (msg.type === 'tours:updated') {
             onToursUpdatedRef.current?.();
           } else if (msg.type === 'bus:approaching' && msg.alert) {
@@ -188,7 +284,7 @@ export function useMyBusRealtime({
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [role, driverId, driverToken]);
+  }, [role, driverId, driverToken, flushPendingLocation]);
 
   useEffect(() => {
     if (!isSupabaseClientConfigured || !supabase) return;
@@ -276,37 +372,45 @@ export function useMyBusRealtime({
   }, [role, driverId, fetchInitialHttp]);
 
   const sendDriverLocation = useCallback(
-    async (payload: {
-      driverId: string;
-      driverName: string;
-      busNo: string;
-      startPoint: string;
-      endPoint: string;
-      routeStops: string[];
-      departureTime?: string;
-      reachingTime?: string;
-      lat: number;
-      lng: number;
-      heading: number | null;
-      speedMs: number | null;
-      accuracy?: number | null;
-      busStatus?: BusIncidentStatus;
-      statusNote?: string;
-      routeCoordinates?: [number, number][];
-    }) => {
+    async (payload: DriverLocationSendPayload) => {
+      let sent = false;
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({ type: 'driver:location', payload })
-        );
-      } else if (driverToken) {
-        await fetch('/api/driver/location', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${driverToken}`,
-          },
-          body: JSON.stringify(payload),
-        });
+        try {
+          wsRef.current.send(
+            JSON.stringify({ type: 'driver:location', payload })
+          );
+          pendingLocationRef.current = null;
+          sent = true;
+        } catch {
+          sent = false;
+        }
+      }
+
+      if (!sent && driverToken) {
+        if (navigator.onLine === false) {
+          pendingLocationRef.current = payload;
+        } else {
+          try {
+            const res = await fetch('/api/driver/location', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${driverToken}`,
+              },
+              body: JSON.stringify(payload),
+            });
+            if (res.ok) {
+              pendingLocationRef.current = null;
+              sent = true;
+            } else {
+              pendingLocationRef.current = payload;
+            }
+          } catch {
+            pendingLocationRef.current = payload;
+          }
+        }
+      } else if (!sent) {
+        pendingLocationRef.current = payload;
       }
 
       if (isSupabaseClientConfigured && supabase) {
@@ -318,23 +422,26 @@ export function useMyBusRealtime({
               ? 0
               : Math.min(110, Math.round(payload.speedMs * 3.6))
             : 0;
-        void supabase.from('live_buses').upsert({
-          driver_id: payload.driverId,
-          driver_name: payload.driverName,
-          bus_no: payload.busNo,
-          start_point: payload.startPoint,
-          end_point: payload.endPoint,
-          route_stops: payload.routeStops,
-          lat: payload.lat,
-          lng: payload.lng,
-          heading: payload.heading,
-          speed_kmh: speedKmh,
-          bus_status: payload.busStatus || 'Normal',
-          status_note: payload.statusNote || '',
-          route_coordinates: payload.routeCoordinates || [],
-          is_active: true,
-          updated_at: new Date().toISOString(),
-        });
+        void supabase
+          .from('live_buses')
+          .upsert({
+            driver_id: payload.driverId,
+            driver_name: payload.driverName,
+            bus_no: payload.busNo,
+            start_point: payload.startPoint,
+            end_point: payload.endPoint,
+            route_stops: payload.routeStops,
+            lat: payload.lat,
+            lng: payload.lng,
+            heading: payload.heading,
+            speed_kmh: speedKmh,
+            bus_status: payload.busStatus || 'Normal',
+            status_note: payload.statusNote || '',
+            route_coordinates: payload.routeCoordinates || [],
+            is_active: true,
+            updated_at: new Date().toISOString(),
+          })
+          .then(() => {}, () => {});
       }
     },
     [driverToken]
@@ -352,14 +459,18 @@ export function useMyBusRealtime({
         wsRef.current.send(JSON.stringify({ type: 'driver:status', payload }));
       }
       if (driverToken) {
-        await fetch('/api/driver/status', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${driverToken}`,
-          },
-          body: JSON.stringify(payload),
-        });
+        try {
+          await fetch('/api/driver/status', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${driverToken}`,
+            },
+            body: JSON.stringify(payload),
+          });
+        } catch {
+          // Will resync on next update
+        }
       }
       if (isSupabaseClientConfigured && supabase) {
         void supabase
@@ -369,7 +480,8 @@ export function useMyBusRealtime({
             status_note: payload.statusNote || '',
             updated_at: new Date().toISOString(),
           })
-          .eq('driver_id', payload.driverId);
+          .eq('driver_id', payload.driverId)
+          .then(() => {}, () => {});
       }
     },
     [driverToken]
@@ -377,24 +489,30 @@ export function useMyBusRealtime({
 
   const sendDriverStop = useCallback(
     async (id: string) => {
+      pendingLocationRef.current = null;
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         wsRef.current.send(JSON.stringify({ type: 'driver:stop', driverId: id }));
       }
       if (driverToken) {
-        await fetch('/api/driver/location', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${driverToken}`,
-          },
-          body: JSON.stringify({ driverId: id, action: 'stop' }),
-        });
+        try {
+          await fetch('/api/driver/location', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${driverToken}`,
+            },
+            body: JSON.stringify({ driverId: id, action: 'stop' }),
+          });
+        } catch {
+          // Handled gracefully
+        }
       }
       if (isSupabaseClientConfigured && supabase) {
         void supabase
           .from('live_buses')
           .update({ is_active: false, updated_at: new Date().toISOString() })
-          .eq('driver_id', id);
+          .eq('driver_id', id)
+          .then(() => {}, () => {});
       }
     },
     [driverToken]
@@ -403,6 +521,7 @@ export function useMyBusRealtime({
   return {
     timings,
     liveBuses,
+    stoppedAlerts,
     stats,
     loading,
     connected,
@@ -412,3 +531,4 @@ export function useMyBusRealtime({
     refresh: fetchInitialHttp,
   };
 }
+

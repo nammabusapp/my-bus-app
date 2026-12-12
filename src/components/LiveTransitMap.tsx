@@ -8,7 +8,11 @@ import {
   ThemeMode,
   UserLocation,
 } from '../types';
-import { formatEtaText } from '../utils/geo';
+import {
+  formatEtaText,
+  haversineDistanceKm,
+  projectBusPosition,
+} from '../utils/geo';
 
 interface LiveTransitMapProps {
   userLocation?: UserLocation | null;
@@ -22,6 +26,27 @@ interface LiveTransitMapProps {
   previewStops?: RouteStopPoint[];
   theme?: ThemeMode;
   className?: string;
+}
+
+interface BusAnimState {
+  currentLat: number;
+  currentLng: number;
+  fromLat: number;
+  fromLng: number;
+  targetLat: number;
+  targetLng: number;
+  serverLat: number;
+  serverLng: number;
+  serverUpdatedAt: number;
+  animStart: number;
+  animDuration: number;
+  heading: number | null;
+  renderedHeading: number | null;
+  speedKmh: number;
+  routeCoordinates?: [number, number][];
+  statusKey: string;
+  bus: LiveBus;
+  isSelected: boolean;
 }
 
 const OSM_TILE_URL = 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
@@ -56,9 +81,17 @@ function createStopIcon(index: number, total: number): L.DivIcon {
   });
 }
 
-function createBusIcon(bus: LiveBus, isSelected: boolean): L.DivIcon {
-  const rotation = typeof bus.heading === 'number' ? Math.round(bus.heading) : 0;
-  const hasHeading = typeof bus.heading === 'number' && !Number.isNaN(bus.heading);
+function createBusIcon(
+  bus: LiveBus,
+  isSelected: boolean,
+  headingOverride?: number | null
+): L.DivIcon {
+  const effectiveHeading =
+    headingOverride !== undefined ? headingOverride : bus.heading;
+  const rotation =
+    typeof effectiveHeading === 'number' ? Math.round(effectiveHeading) : 0;
+  const hasHeading =
+    typeof effectiveHeading === 'number' && !Number.isNaN(effectiveHeading);
 
   const isCritical =
     bus.busStatus === 'Accident' ||
@@ -97,6 +130,12 @@ function createBusIcon(bus: LiveBus, isSelected: boolean): L.DivIcon {
   });
 }
 
+function headingDelta(a: number | null, b: number | null): number {
+  if (a === null && b === null) return 0;
+  if (a === null || b === null) return 180;
+  return Math.abs((((a - b) % 360) + 540) % 360 - 180);
+}
+
 export function LiveTransitMap({
   userLocation,
   liveBuses,
@@ -113,6 +152,8 @@ export function LiveTransitMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const busMarkersRef = useRef<Map<string, L.Marker>>(new Map());
+  const busAnimRef = useRef<Map<string, BusAnimState>>(new Map());
+  const rafIdRef = useRef<number | null>(null);
   const stopMarkersRef = useRef<L.Marker[]>([]);
   const userMarkerRef = useRef<L.Marker | null>(null);
   const userVectorCasingRef = useRef<L.Polyline | null>(null);
@@ -161,13 +202,99 @@ export function LiveTransitMap({
     });
     resizeObserver.observe(containerRef.current);
 
+    let active = true;
+    let lastIconCheck = 0;
+
+    const tick = (nowPerf: number) => {
+      if (!active) return;
+      const nowWall = Date.now();
+      const shouldCheckIcon = nowPerf - lastIconCheck >= 220;
+      if (shouldCheckIcon) lastIconCheck = nowPerf;
+
+      for (const [id, state] of busAnimRef.current.entries()) {
+        const marker = busMarkersRef.current.get(id);
+        if (!marker) continue;
+
+        let targetLat = state.targetLat;
+        let targetLng = state.targetLng;
+        let activeHeading = state.heading;
+
+        const animElapsed = nowPerf - state.animStart;
+        if (animElapsed < state.animDuration) {
+          const rawT = Math.max(0, Math.min(1, animElapsed / state.animDuration));
+          const eased = 1 - (1 - rawT) * (1 - rawT);
+          targetLat = state.fromLat + (state.targetLat - state.fromLat) * eased;
+          targetLng = state.fromLng + (state.targetLng - state.fromLng) * eased;
+        } else {
+          // If the bus has recorded moving speed >= 4 km/h, glide smoothly between GPS updates
+          // and during low-network dead-zones (up to 10 minutes)
+          const sinceUpdateMs = nowWall - state.serverUpdatedAt;
+          if (
+            state.speedKmh >= 4 &&
+            sinceUpdateMs >= 450 &&
+            sinceUpdateMs <= 10 * 60 * 1000
+          ) {
+            const projected = projectBusPosition({
+              lat: state.serverLat,
+              lng: state.serverLng,
+              heading: state.heading,
+              speedKmh: state.speedKmh,
+              elapsedMs: sinceUpdateMs,
+              routeCoordinates: state.routeCoordinates,
+            });
+            targetLat = projected.lat;
+            targetLng = projected.lng;
+            if (projected.heading !== null) {
+              activeHeading = projected.heading;
+            }
+          }
+        }
+
+        const stepDistKm = haversineDistanceKm(
+          state.currentLat,
+          state.currentLng,
+          targetLat,
+          targetLng
+        );
+        if (stepDistKm > 0.00025) {
+          // Gentle smoothing factor prevents visible snaps between transitions
+          const lerp = animElapsed < state.animDuration ? 1 : 0.35;
+          state.currentLat =
+            state.currentLat + (targetLat - state.currentLat) * lerp;
+          state.currentLng =
+            state.currentLng + (targetLng - state.currentLng) * lerp;
+          marker.setLatLng([state.currentLat, state.currentLng]);
+        }
+
+        if (
+          shouldCheckIcon &&
+          headingDelta(state.renderedHeading, activeHeading) >= 5
+        ) {
+          state.renderedHeading = activeHeading;
+          marker.setIcon(
+            createBusIcon(state.bus, state.isSelected, activeHeading)
+          );
+        }
+      }
+
+      rafIdRef.current = window.requestAnimationFrame(tick);
+    };
+
+    rafIdRef.current = window.requestAnimationFrame(tick);
+
     return () => {
+      active = false;
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       window.clearTimeout(t1);
       window.clearTimeout(t2);
       resizeObserver.disconnect();
       map.remove();
       mapRef.current = null;
       busMarkersRef.current.clear();
+      busAnimRef.current.clear();
       stopMarkersRef.current = [];
       userMarkerRef.current = null;
       userVectorCasingRef.current = null;
@@ -277,35 +404,100 @@ export function LiveTransitMap({
       if (!activeIds.has(id)) {
         marker.remove();
         busMarkersRef.current.delete(id);
+        busAnimRef.current.delete(id);
       }
     }
+
+    const nowPerf = performance.now();
 
     for (const bus of liveBuses) {
       const isSelected = bus.driverId === selectedBusId;
       const existing = busMarkersRef.current.get(bus.driverId);
+      const prevAnim = busAnimRef.current.get(bus.driverId);
+      const statusKey = `${bus.busNo}:${bus.busStatus}:${isSelected ? 1 : 0}`;
+      const effectiveSpeedKmh =
+        bus.speedKmh >= 4
+          ? bus.speedKmh
+          : bus.lastMovingSpeedKmh &&
+            bus.lastMovingSpeedKmh >= 4 &&
+            bus.speedKmh > 0
+          ? bus.lastMovingSpeedKmh
+          : bus.speedKmh;
+
       const statusHtml =
         bus.busStatus && bus.busStatus !== 'Normal'
           ? `<div style="font-size:11px;color:#dc2626;font-weight:700;margin-top:3px;">Alert: ${bus.busStatus}${
               bus.statusNote ? ` — ${bus.statusNote}` : ''
             }</div>`
           : '';
+      const phoneHtml = bus.driverPhone
+        ? `<div style="font-size:11px;color:#475569;margin-top:2px;">Driver Tel: ${bus.driverPhone}</div>`
+        : '';
       const popupHtml = `
         <div style="font-family:'DM Sans',sans-serif;min-width:180px;">
           <div style="font-weight:700;font-size:13px;color:#0f172a;">Bus ${bus.busNo}</div>
           <div style="font-size:12px;color:#334155;margin-top:2px;">${bus.startPoint} &rarr; ${bus.endPoint}</div>
+          ${phoneHtml}
           ${statusHtml}
           <div style="font-size:11px;color:#2563eb;margin-top:4px;font-weight:600;">${bus.directionText}</div>
-          <div style="font-size:11px;color:#64748b;margin-top:2px;">Speed: ${bus.speedKmh} km/h</div>
+          <div style="font-size:11px;color:#64748b;margin-top:2px;">Speed: ${effectiveSpeedKmh} km/h</div>
         </div>
       `;
 
-      if (existing) {
-        existing.setLatLng([bus.lat, bus.lng]);
-        existing.setIcon(createBusIcon(bus, isSelected));
+      if (existing && prevAnim) {
+        const distFromCurrentKm = haversineDistanceKm(
+          prevAnim.currentLat,
+          prevAnim.currentLng,
+          bus.lat,
+          bus.lng
+        );
+        const serverMoved =
+          Math.abs(prevAnim.serverLat - bus.lat) > 1e-6 ||
+          Math.abs(prevAnim.serverLng - bus.lng) > 1e-6;
+
+        if (serverMoved) {
+          // If jump is tiny (< 5 km), smoothly interpolate from current rendered position
+          if (distFromCurrentKm < 5) {
+            prevAnim.fromLat = prevAnim.currentLat;
+            prevAnim.fromLng = prevAnim.currentLng;
+            prevAnim.targetLat = bus.lat;
+            prevAnim.targetLng = bus.lng;
+            prevAnim.animStart = nowPerf;
+            prevAnim.animDuration = 850;
+          } else {
+            prevAnim.currentLat = bus.lat;
+            prevAnim.currentLng = bus.lng;
+            prevAnim.fromLat = bus.lat;
+            prevAnim.fromLng = bus.lng;
+            prevAnim.targetLat = bus.lat;
+            prevAnim.targetLng = bus.lng;
+            prevAnim.animStart = nowPerf;
+            prevAnim.animDuration = 0;
+            existing.setLatLng([bus.lat, bus.lng]);
+          }
+        }
+
+        prevAnim.serverLat = bus.lat;
+        prevAnim.serverLng = bus.lng;
+        prevAnim.serverUpdatedAt = bus.updatedAt || Date.now();
+        prevAnim.heading = bus.heading;
+        prevAnim.speedKmh = effectiveSpeedKmh;
+        prevAnim.routeCoordinates = bus.routeCoordinates;
+        prevAnim.bus = bus;
+        prevAnim.isSelected = isSelected;
+
+        if (
+          prevAnim.statusKey !== statusKey ||
+          headingDelta(prevAnim.renderedHeading, bus.heading) >= 5
+        ) {
+          prevAnim.statusKey = statusKey;
+          prevAnim.renderedHeading = bus.heading;
+          existing.setIcon(createBusIcon(bus, isSelected, bus.heading));
+        }
         existing.setPopupContent(popupHtml);
       } else {
         const marker = L.marker([bus.lat, bus.lng], {
-          icon: createBusIcon(bus, isSelected),
+          icon: createBusIcon(bus, isSelected, bus.heading),
         })
           .addTo(map)
           .bindPopup(popupHtml);
@@ -314,6 +506,26 @@ export function LiveTransitMap({
           onSelectBusRef.current?.(bus.driverId);
         });
         busMarkersRef.current.set(bus.driverId, marker);
+        busAnimRef.current.set(bus.driverId, {
+          currentLat: bus.lat,
+          currentLng: bus.lng,
+          fromLat: bus.lat,
+          fromLng: bus.lng,
+          targetLat: bus.lat,
+          targetLng: bus.lng,
+          serverLat: bus.lat,
+          serverLng: bus.lng,
+          serverUpdatedAt: bus.updatedAt || Date.now(),
+          animStart: nowPerf,
+          animDuration: 0,
+          heading: bus.heading,
+          renderedHeading: bus.heading,
+          speedKmh: effectiveSpeedKmh,
+          routeCoordinates: bus.routeCoordinates,
+          statusKey,
+          bus,
+          isSelected,
+        });
       }
     }
 
@@ -419,3 +631,4 @@ export function LiveTransitMap({
     />
   );
 }
+
