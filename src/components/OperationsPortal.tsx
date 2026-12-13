@@ -21,6 +21,7 @@ import {
   MapPin,
   Navigation,
   Phone,
+  Play,
   Plus,
   Radio,
   RotateCcw,
@@ -58,7 +59,17 @@ import {
   formatEtaText,
   geocodePlace,
   haversineDistanceKm,
+  placeMatchesQuery,
 } from '../utils/geo';
+import {
+  clearMemoryAdminSession,
+  clearMemoryDriverSession,
+  getClientDeviceIdentifiers,
+  getMemoryAdminSession,
+  getMemoryDriverSession,
+  setMemoryAdminSession,
+  setMemoryDriverSession,
+} from '../utils/authMemory';
 import { transliterateToKannada } from '../utils/kannada';
 import { LanguageToggle } from './LanguageToggle';
 import { LiveTransitMap } from './LiveTransitMap';
@@ -218,30 +229,16 @@ export function OperationsPortal({
     setMode(initialMode);
   }, [initialMode]);
 
-  // --- DRIVER STATE ---
-  const [driver, setDriver] = useState<DriverProfile | null>(() => {
-    try {
-      const raw = localStorage.getItem('mybus_driver_profile');
-      return raw ? (JSON.parse(raw) as DriverProfile) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [driverToken, setDriverToken] = useState<string | null>(() => {
-    try {
-      return localStorage.getItem('mybus_driver_token');
-    } catch {
-      return null;
-    }
-  });
+  // --- DRIVER STATE (tokens held in JS memory only) ---
+  const [driver, setDriver] = useState<DriverProfile | null>(
+    () => getMemoryDriverSession().profile
+  );
+  const [driverToken, setDriverToken] = useState<string | null>(
+    () => getMemoryDriverSession().token
+  );
   const [driverStep, setDriverStep] = useState<DriverStep>(() => {
-    try {
-      const hasToken = Boolean(localStorage.getItem('mybus_driver_token'));
-      const hasProfile = Boolean(localStorage.getItem('mybus_driver_profile'));
-      return hasToken && hasProfile ? 'permission' : 'login';
-    } catch {
-      return 'login';
-    }
+    const mem = getMemoryDriverSession();
+    return mem.token && mem.profile ? 'permission' : 'login';
   });
   const [driverAuthMode, setDriverAuthMode] = useState<'login' | 'register'>(
     'login'
@@ -315,9 +312,15 @@ export function OperationsPortal({
   );
   const stopInputRefs = useRef<Array<HTMLInputElement | null>>([]);
 
-  // Completed Tours State
+  // Completed & Available Trips Modal State
   const [completedTours, setCompletedTours] = useState<CompletedTour[]>([]);
   const [showCompletedTours, setShowCompletedTours] = useState(false);
+  const [tripsModalTab, setTripsModalTab] = useState<'completed' | 'available'>(
+    'completed'
+  );
+  const [availableTripSearchInput, setAvailableTripSearchInput] = useState('');
+  const [appliedAvailableTripSearch, setAppliedAvailableTripSearch] =
+    useState('');
   const [tourLoadedBanner, setTourLoadedBanner] = useState<string | null>(null);
 
   // Bus Incident Status State
@@ -330,12 +333,12 @@ export function OperationsPortal({
   const [sharingBanner, setSharingBanner] = useState<string | null>(null);
   const [driverNotificationsOpen, setDriverNotificationsOpen] = useState(false);
 
-  // --- ADMIN STATE ---
-  const [adminToken, setAdminToken] = useState<string | null>(() =>
-    sessionStorage.getItem('mybus_admin_token')
+  // --- ADMIN STATE (tokens held in JS memory only) ---
+  const [adminToken, setAdminToken] = useState<string | null>(
+    () => getMemoryAdminSession().token
   );
   const [adminEmail, setAdminEmail] = useState<string>(
-    () => sessionStorage.getItem('mybus_admin_email') || ''
+    () => getMemoryAdminSession().email
   );
   const [emailInput, setEmailInput] = useState('');
   const [passwordInput, setPasswordInput] = useState('');
@@ -372,6 +375,9 @@ export function OperationsPortal({
   const [dismissedStoppedKeys, setDismissedStoppedKeys] = useState<
     Record<string, boolean>
   >({});
+  const [dismissedTakeoverNotifIds, setDismissedTakeoverNotifIds] = useState<
+    Record<string, boolean>
+  >({});
   const [selectedStoppedAlert, setSelectedStoppedAlert] =
     useState<StoppedBusAlert | null>(null);
   const [liveClockTick, setLiveClockTick] = useState(() => Date.now());
@@ -403,6 +409,13 @@ export function OperationsPortal({
   const wakeLockRef = useRef<{ release?: () => Promise<void> } | null>(null);
   const justStoppedUntilRef = useRef<number>(0);
   const explicitStartPendingRef = useRef<boolean>(false);
+  const driverExplicitlyStoppedRef = useRef<boolean>(false);
+  const pendingTakeoverRef = useRef<{
+    timingId: string;
+    originalBusNo: string;
+    startPoint: string;
+    endPoint: string;
+  } | null>(null);
   const isSharingRef = useRef<boolean>(isSharing);
   isSharingRef.current = isSharing;
   const lastAdminRoadRef = useRef<{
@@ -449,7 +462,9 @@ export function OperationsPortal({
   const handleForceStopped = useCallback(
     (reason: string) => {
       explicitStartPendingRef.current = false;
-      justStoppedUntilRef.current = Date.now() + 6000;
+      driverExplicitlyStoppedRef.current = true;
+      isSharingRef.current = false;
+      justStoppedUntilRef.current = Date.now() + 8000;
       stopGpsWatch();
       setIsSharing(false);
       setSharingBanner(reason);
@@ -473,6 +488,7 @@ export function OperationsPortal({
   );
 
   const clearDriverLocalStorage = useCallback((targetDriverId?: string) => {
+    clearMemoryDriverSession();
     const targetNorm = targetDriverId ? targetDriverId.trim().toUpperCase() : '';
     try {
       if (targetNorm) {
@@ -487,38 +503,48 @@ export function OperationsPortal({
           }
         }
         keysToRemove.forEach((k) => localStorage.removeItem(k));
-
-        const rawProfile =
-          localStorage.getItem('mybus_driver_profile') ||
-          sessionStorage.getItem('mybus_driver_profile');
-        if (rawProfile) {
-          try {
-            const parsed = JSON.parse(rawProfile) as { driverId?: string };
-            if (
-              typeof parsed.driverId === 'string' &&
-              parsed.driverId.trim().toUpperCase() === targetNorm
-            ) {
-              localStorage.removeItem('mybus_driver_token');
-              localStorage.removeItem('mybus_driver_profile');
-              sessionStorage.removeItem('mybus_driver_profile');
-            }
-          } catch {
-            // Ignore malformed profile JSON
-          }
-        }
-      } else {
-        localStorage.removeItem('mybus_driver_token');
-        localStorage.removeItem('mybus_driver_profile');
-        sessionStorage.removeItem('mybus_driver_profile');
       }
+      localStorage.removeItem('mybus_driver_token');
+      localStorage.removeItem('mybus_driver_profile');
+      sessionStorage.removeItem('mybus_driver_profile');
     } catch {
       // Ignore storage access errors
     }
   }, []);
 
-  const handleAdminLogout = useCallback(() => {
-    sessionStorage.removeItem('mybus_admin_token');
-    sessionStorage.removeItem('mybus_admin_email');
+  const resetDriverSessionLocal = useCallback(
+    (notice?: string) => {
+      clearMemoryDriverSession();
+      stopGpsWatch();
+      driverExplicitlyStoppedRef.current = false;
+      isSharingRef.current = false;
+      pendingTakeoverRef.current = null;
+      explicitStartPendingRef.current = false;
+      hydratedDriverKeyRef.current = null;
+      lastGpsFixRef.current = null;
+      setIsSharing(false);
+      setDriverToken(null);
+      setDriver(null);
+      setCompletedTours([]);
+      setShowCompletedTours(false);
+      setProfileModalOpen(false);
+      setDriverNotificationsOpen(false);
+      setDriverStep('login');
+      if (notice) {
+        setDriverAuthError(notice);
+      }
+    },
+    [stopGpsWatch]
+  );
+
+  const resetAdminSessionLocal = useCallback((notice?: string) => {
+    clearMemoryAdminSession();
+    try {
+      sessionStorage.removeItem('mybus_admin_token');
+      sessionStorage.removeItem('mybus_admin_email');
+    } catch {
+      // Ignore storage access errors
+    }
     setAdminToken(null);
     setAdminEmail('');
     setDriversList([]);
@@ -536,7 +562,22 @@ export function OperationsPortal({
     setAdminFallbackPolyline(undefined);
     setAdminNotificationsOpen(false);
     setAdminSubView('dashboard');
+    if (notice) {
+      setAdminLoginError(notice);
+    }
   }, []);
+
+  const handleAdminLogout = useCallback(() => {
+    const tokenToRevoke = adminToken || getMemoryAdminSession().token;
+    if (tokenToRevoke) {
+      void fetch('/api/admin/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenToRevoke}` },
+        keepalive: true,
+      }).catch(() => {});
+    }
+    resetAdminSessionLocal();
+  }, [adminToken, resetAdminSessionLocal]);
 
   const fetchAdminDrivers = useCallback(async () => {
     if (!adminToken) return;
@@ -595,6 +636,7 @@ export function OperationsPortal({
     sendDriverLocation,
     sendDriverStatus,
     sendDriverStop,
+    removeLocalLiveBus,
     refresh,
   } = useMyBusRealtime({
     role: mode === 'driver' ? 'driver' : 'admin',
@@ -627,6 +669,17 @@ export function OperationsPortal({
         void fetchDriverTours();
       }
     },
+    onSessionInvalidated: (invalidRole) => {
+      if (invalidRole === 'driver') {
+        resetDriverSessionLocal(
+          'Your driver session ended or was logged out. Please log in again.'
+        );
+      } else if (invalidRole === 'admin') {
+        resetAdminSessionLocal(
+          'Your administrator session ended or was logged out. Please log in again.'
+        );
+      }
+    },
   });
   refreshRealtimeRef.current = refresh;
 
@@ -655,7 +708,10 @@ export function OperationsPortal({
 
   const handleIncomingGpsPosition = useCallback(
     (pos: GeolocationPosition, activeDriver: DriverProfile) => {
-      if (!isSharingRef.current && !explicitStartPendingRef.current) {
+      if (
+        driverExplicitlyStoppedRef.current ||
+        (!isSharingRef.current && !explicitStartPendingRef.current)
+      ) {
         return;
       }
       const now = Date.now();
@@ -756,12 +812,26 @@ export function OperationsPortal({
       ) {
         const shouldExplicitStart = explicitStartPendingRef.current;
         explicitStartPendingRef.current = false;
+        const cleanStartNow = livePayloadRef.current.startPoint.trim();
+        const cleanEndNow = livePayloadRef.current.endPoint.trim();
+        const takeoverInfo = pendingTakeoverRef.current;
+        const matchesTakeover =
+          takeoverInfo &&
+          takeoverInfo.startPoint.trim().toLowerCase() ===
+            cleanStartNow.toLowerCase() &&
+          takeoverInfo.endPoint.trim().toLowerCase() ===
+            cleanEndNow.toLowerCase() &&
+          takeoverInfo.originalBusNo.trim().toUpperCase() !==
+            activeDriver.busNo.trim().toUpperCase();
+        if (matchesTakeover) {
+          pendingTakeoverRef.current = null;
+        }
         void sendDriverLocation({
           driverId: activeDriver.driverId,
           driverName: activeDriver.name,
           busNo: activeDriver.busNo,
-          startPoint: livePayloadRef.current.startPoint.trim(),
-          endPoint: livePayloadRef.current.endPoint.trim(),
+          startPoint: cleanStartNow,
+          endPoint: cleanEndNow,
           routeStops: livePayloadRef.current.routeStops
             .map((s) => s.trim())
             .filter(Boolean),
@@ -779,6 +849,10 @@ export function OperationsPortal({
               ? routePolylineRef.current
               : undefined,
           explicitStart: shouldExplicitStart ? true : undefined,
+          takenOverTimingId: matchesTakeover ? takeoverInfo?.timingId : undefined,
+          takenOverBusNo: matchesTakeover
+            ? takeoverInfo?.originalBusNo
+            : undefined,
         });
       }
     },
@@ -870,7 +944,11 @@ export function OperationsPortal({
     const activeBus = liveBuses.find(
       (b) => b.driverId.toUpperCase() === driver.driverId.toUpperCase()
     );
-    if (activeBus && Date.now() > justStoppedUntilRef.current) {
+    if (
+      activeBus &&
+      !driverExplicitlyStoppedRef.current &&
+      Date.now() > justStoppedUntilRef.current
+    ) {
       if (!isSharing) {
         hydrateFromLiveBus(activeBus, driver);
       }
@@ -1158,6 +1236,12 @@ export function OperationsPortal({
           driverPhoto: profileForm.driverPhoto,
         }),
       });
+      if (res.status === 401) {
+        resetDriverSessionLocal(
+          'Your driver session ended. Please log in again.'
+        );
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         setProfileError(data.error || 'Failed to update profile.');
@@ -1166,14 +1250,7 @@ export function OperationsPortal({
       if (data.driver) {
         const updatedDriver = data.driver as DriverProfile;
         setDriver(updatedDriver);
-        try {
-          localStorage.setItem(
-            'mybus_driver_profile',
-            JSON.stringify(updatedDriver)
-          );
-        } catch {
-          // Ignore storage error
-        }
+        setMemoryDriverSession(driverToken, updatedDriver);
         setProfileForm({
           name: updatedDriver.name || '',
           busNo: updatedDriver.busNo || '',
@@ -1202,9 +1279,10 @@ export function OperationsPortal({
         driverAuthMode === 'login'
           ? '/api/driver/login'
           : '/api/driver/register';
+      const { deviceId, tabId } = getClientDeviceIdentifiers();
       const body =
         driverAuthMode === 'login'
-          ? { driverId: driverIdInput, pin: pinInput }
+          ? { driverId: driverIdInput, pin: pinInput, deviceId, tabId }
           : {
               driverId: driverIdInput,
               name: nameInput,
@@ -1257,15 +1335,7 @@ export function OperationsPortal({
       }
 
       const loggedDriver = data.driver as DriverProfile;
-      try {
-        localStorage.setItem('mybus_driver_token', data.token);
-        localStorage.setItem(
-          'mybus_driver_profile',
-          JSON.stringify(loggedDriver)
-        );
-      } catch {
-        // Ignore storage error
-      }
+      setMemoryDriverSession(data.token, loggedDriver);
       setDriverIdInput('');
       setPinInput('');
       if (Array.isArray(data.completedTours)) {
@@ -1488,6 +1558,7 @@ export function OperationsPortal({
 
   const handleApplyCompletedTour = (tour: CompletedTour) => {
     if (!driver) return;
+    pendingTakeoverRef.current = null;
     hydratedDriverKeyRef.current = driver.driverId;
     setStartPoint(tour.startPoint);
     setEndPoint(tour.endPoint);
@@ -1517,6 +1588,80 @@ export function OperationsPortal({
         statusNote: statusNote.trim(),
         departureTime: tour.departureTime || driverDepartureTime,
         reachingTime: tour.reachingTime || driverReachingTime,
+      });
+    }
+  };
+
+  const handleStartAvailableTour = (timing: BusTiming) => {
+    if (!driver) return;
+    hydratedDriverKeyRef.current = driver.driverId;
+    const validDep = /^\d{2}:\d{2}$/.test(timing.departureTime || '')
+      ? timing.departureTime
+      : '';
+    const validArr = /^\d{2}:\d{2}$/.test(timing.arrivalTime || '')
+      ? timing.arrivalTime
+      : '';
+
+    setStartPoint(timing.startPoint);
+    setEndPoint(timing.endPoint);
+    setRouteStops(Array.isArray(timing.stops) ? [...timing.stops] : []);
+    if (validDep) setDriverDepartureTime(validDep);
+    if (validArr) setDriverReachingTime(validArr);
+    if (validDep || validArr) {
+      try {
+        localStorage.setItem(
+          `mybus_driver_schedule_${driver.driverId}`,
+          JSON.stringify({
+            departureTime: validDep || driverDepartureTime,
+            reachingTime: validArr || driverReachingTime,
+          })
+        );
+      } catch {
+        // Ignore storage error
+      }
+    }
+
+    const isOtherBus =
+      timing.busNo.trim().toUpperCase() !== driver.busNo.trim().toUpperCase();
+    pendingTakeoverRef.current = isOtherBus
+      ? {
+          timingId: timing.id,
+          originalBusNo: timing.busNo,
+          startPoint: timing.startPoint,
+          endPoint: timing.endPoint,
+        }
+      : null;
+
+    setSharingBanner(null);
+    setShowCompletedTours(false);
+    setTourLoadedBanner(
+      isOtherBus
+        ? lang === 'kn'
+          ? `ಬಸ್ ${timing.busNo} ಮಾರ್ಗ (${timing.startPoint} → ${timing.endPoint}) ತುಂಬಲಾಗಿದೆ. ನಿಮ್ಮ ಬಸ್ ${driver.busNo} ನೊಂದಿಗೆ ನೇರ ಹಂಚಿಕೆ ಪ್ರಾರಂಭಿಸಿ.`
+          : `Loaded Bus ${timing.busNo} trip (${timing.startPoint} → ${timing.endPoint}). Click Start Live Location Sharing to run this tour with Bus ${driver.busNo}.`
+        : `${timing.startPoint} → ${timing.endPoint} · ${t.tourLoadedMsg}`
+    );
+
+    if (isSharing && currentCoords) {
+      if (isOtherBus) {
+        pendingTakeoverRef.current = null;
+      }
+      void sendDriverLocation({
+        driverId: driver.driverId,
+        driverName: driver.name,
+        busNo: driver.busNo,
+        startPoint: timing.startPoint.trim(),
+        endPoint: timing.endPoint.trim(),
+        routeStops: Array.isArray(timing.stops)
+          ? timing.stops.map((s) => s.trim()).filter(Boolean)
+          : [],
+        departureTime: validDep || driverDepartureTime,
+        reachingTime: validArr || driverReachingTime,
+        ...currentCoords,
+        busStatus,
+        statusNote: statusNote.trim(),
+        takenOverTimingId: isOtherBus ? timing.id : undefined,
+        takenOverBusNo: isOtherBus ? timing.busNo : undefined,
       });
     }
   };
@@ -1558,6 +1703,8 @@ export function OperationsPortal({
       return;
     }
 
+    driverExplicitlyStoppedRef.current = false;
+    isSharingRef.current = true;
     justStoppedUntilRef.current = 0;
     explicitStartPendingRef.current = true;
     setSharingBanner(null);
@@ -1566,12 +1713,26 @@ export function OperationsPortal({
 
     if (currentCoords) {
       explicitStartPendingRef.current = false;
+      const cleanStartNow = startPoint.trim();
+      const cleanEndNow = endPoint.trim();
+      const takeoverInfo = pendingTakeoverRef.current;
+      const matchesTakeover =
+        takeoverInfo &&
+        takeoverInfo.startPoint.trim().toLowerCase() ===
+          cleanStartNow.toLowerCase() &&
+        takeoverInfo.endPoint.trim().toLowerCase() ===
+          cleanEndNow.toLowerCase() &&
+        takeoverInfo.originalBusNo.trim().toUpperCase() !==
+          driver.busNo.trim().toUpperCase();
+      if (matchesTakeover) {
+        pendingTakeoverRef.current = null;
+      }
       void sendDriverLocation({
         driverId: driver.driverId,
         driverName: driver.name,
         busNo: driver.busNo,
-        startPoint: startPoint.trim(),
-        endPoint: endPoint.trim(),
+        startPoint: cleanStartNow,
+        endPoint: cleanEndNow,
         routeStops: routeStops.map((s) => s.trim()).filter(Boolean),
         departureTime: driverDepartureTime,
         reachingTime: driverReachingTime,
@@ -1583,6 +1744,10 @@ export function OperationsPortal({
             ? routePolylineRef.current
             : undefined,
         explicitStart: true,
+        takenOverTimingId: matchesTakeover ? takeoverInfo?.timingId : undefined,
+        takenOverBusNo: matchesTakeover
+          ? takeoverInfo?.originalBusNo
+          : undefined,
       });
     }
 
@@ -1595,13 +1760,17 @@ export function OperationsPortal({
       setSharingBanner('Geolocation is unavailable on this device.');
       return;
     }
+    driverExplicitlyStoppedRef.current = false;
     setSharingBanner(t.gpsResumedBanner);
     startGpsWatchForDriver(driver);
   };
 
   const handleStopSharing = async () => {
+    driverExplicitlyStoppedRef.current = true;
+    isSharingRef.current = false;
     explicitStartPendingRef.current = false;
-    justStoppedUntilRef.current = Date.now() + 4000;
+    pendingTakeoverRef.current = null;
+    justStoppedUntilRef.current = Date.now() + 8000;
     stopGpsWatch();
     setIsSharing(false);
     setSharingBanner(
@@ -1610,15 +1779,30 @@ export function OperationsPortal({
         : 'Live location sharing stopped and tour saved.'
     );
     if (driver) {
+      removeLocalLiveBus(driver.driverId);
       await sendDriverStop(driver.driverId);
       await fetchDriverTours();
+      await refresh();
     }
   };
 
   const handleDriverLogout = async () => {
+    const tokenToRevoke = driverToken || getMemoryDriverSession().token;
     if (isSharing && driver) {
       await handleStopSharing();
     }
+    if (tokenToRevoke) {
+      try {
+        await fetch('/api/driver/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenToRevoke}` },
+          keepalive: true,
+        });
+      } catch {
+        // Best-effort server logout
+      }
+    }
+    clearMemoryDriverSession();
     try {
       localStorage.removeItem('mybus_driver_token');
       localStorage.removeItem('mybus_driver_profile');
@@ -1626,6 +1810,9 @@ export function OperationsPortal({
     } catch {
       // Ignore storage error
     }
+    driverExplicitlyStoppedRef.current = false;
+    isSharingRef.current = false;
+    pendingTakeoverRef.current = null;
     explicitStartPendingRef.current = false;
     hydratedDriverKeyRef.current = null;
     lastGpsFixRef.current = null;
@@ -1639,6 +1826,9 @@ export function OperationsPortal({
     setCameraStreamTarget(null);
     setCompletedTours([]);
     setShowCompletedTours(false);
+    setTripsModalTab('completed');
+    setAvailableTripSearchInput('');
+    setAppliedAvailableTripSearch('');
     setTourLoadedBanner(null);
     setStartPoint('');
     setEndPoint('');
@@ -1773,10 +1963,16 @@ export function OperationsPortal({
     setAdminLoginError(null);
     setAdminLoginLoading(true);
     try {
+      const { deviceId, tabId } = getClientDeviceIdentifiers();
       const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: emailInput, password: passwordInput }),
+        body: JSON.stringify({
+          email: emailInput,
+          password: passwordInput,
+          deviceId,
+          tabId,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1784,8 +1980,7 @@ export function OperationsPortal({
         setAdminLoginLoading(false);
         return;
       }
-      sessionStorage.setItem('mybus_admin_token', data.token);
-      sessionStorage.setItem('mybus_admin_email', data.admin.email);
+      setMemoryAdminSession(data.token, data.admin.email);
       setAdminToken(data.token);
       setAdminEmail(data.admin.email);
       setAdminSubView('dashboard');
@@ -1917,6 +2112,7 @@ export function OperationsPortal({
         return;
       }
       if (res.ok) {
+        removeLocalLiveBus(driverId);
         if (
           trackedAdminBusId &&
           trackedAdminBusId.toUpperCase() === driverId.toUpperCase()
@@ -1930,6 +2126,12 @@ export function OperationsPortal({
         setAdminActionMsg(
           `Stopped live location sharing for Bus ${busNo} (${driverId}).`
         );
+        await refresh();
+      } else {
+        const errData = (await res.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        setAdminActionMsg(errData?.error || 'Failed to stop driver sharing.');
       }
     } catch {
       setAdminActionMsg('Failed to stop driver sharing.');
@@ -2557,6 +2759,8 @@ export function OperationsPortal({
                       <ArrowLeft className="w-4 h-4" />
                       <span>{t.signOut}</span>
                     </button>
+                  </div>
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={openDriverProfileModal}
@@ -2575,10 +2779,10 @@ export function OperationsPortal({
                         <User className="w-4 h-4 text-blue-700 dark:text-blue-300" />
                       )}
                     </button>
+                    <span className="font-mono">
+                      {driver.driverId} · Bus {driver.busNo}
+                    </span>
                   </div>
-                  <span className="font-mono">
-                    {driver.driverId} · Bus {driver.busNo}
-                  </span>
                 </div>
 
                 <div className="w-14 h-14 rounded-2xl bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-400 flex items-center justify-center mx-auto mb-5">
@@ -2632,6 +2836,24 @@ export function OperationsPortal({
                     <span>{t.back}</span>
                   </button>
                   <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={openDriverProfileModal}
+                      title={t.viewProfileBtn}
+                      aria-label={t.viewProfileBtn}
+                      className="w-11 h-11 rounded-full border-2 border-blue-600 dark:border-blue-400 bg-blue-50 dark:bg-blue-950/60 hover:ring-2 hover:ring-blue-500/40 overflow-hidden flex items-center justify-center shrink-0 cursor-pointer transition-all"
+                    >
+                      {driver.driverPhoto &&
+                      isSafeDataImageUrl(driver.driverPhoto) ? (
+                        <img
+                          src={driver.driverPhoto}
+                          alt={driver.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <User className="w-5 h-5 text-blue-700 dark:text-blue-300" />
+                      )}
+                    </button>
                     <div>
                       <h1 className="text-base sm:text-lg font-bold text-slate-900 dark:text-white">
                         {driver.busNo} · {driver.name}
@@ -2642,7 +2864,12 @@ export function OperationsPortal({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setShowCompletedTours((v) => !v)}
+                      onClick={() => {
+                        setTripsModalTab('completed');
+                        setAvailableTripSearchInput('');
+                        setAppliedAvailableTripSearch('');
+                        setShowCompletedTours(true);
+                      }}
                       aria-expanded={showCompletedTours}
                       className={`min-h-[40px] px-3 py-1.5 text-xs font-semibold rounded-lg border flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
                         showCompletedTours
@@ -2702,25 +2929,6 @@ export function OperationsPortal({
                     <LogOut className="w-4 h-4" />
                     <span>{t.signOut}</span>
                   </button>
-
-                  <button
-                    type="button"
-                    onClick={openDriverProfileModal}
-                    title={t.viewProfileBtn}
-                    aria-label={t.viewProfileBtn}
-                    className="w-11 h-11 rounded-full border-2 border-blue-600 dark:border-blue-400 bg-blue-50 dark:bg-blue-950/60 hover:ring-2 hover:ring-blue-500/40 overflow-hidden flex items-center justify-center shrink-0 cursor-pointer transition-all"
-                  >
-                    {driver.driverPhoto &&
-                    isSafeDataImageUrl(driver.driverPhoto) ? (
-                      <img
-                        src={driver.driverPhoto}
-                        alt={driver.name}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <User className="w-5 h-5 text-blue-700 dark:text-blue-300" />
-                    )}
-                  </button>
                 </div>
               </div>
 
@@ -2762,97 +2970,6 @@ export function OperationsPortal({
 
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
                 <section className="lg:col-span-5 flex flex-col gap-4">
-                  {/* 0. Completed Tours (Shown only when button next to driver name is clicked) */}
-                  {showCompletedTours && (
-                    <div className="bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-900/70 rounded-xl p-5 space-y-3 shadow-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                          <RotateCcw className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-                          <span>{t.completedToursTitle}</span>
-                        </h2>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                            {completedTours.length}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setShowCompletedTours(false)}
-                            aria-label={t.close}
-                            className="min-w-[32px] min-h-[32px] rounded-md hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
-                          >
-                            <X className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        {t.completedToursHint}
-                      </p>
-
-                      {completedTours.length === 0 ? (
-                        <p className="text-xs text-slate-500 dark:text-slate-400 py-2">
-                          {t.noCompletedTours}
-                        </p>
-                      ) : (
-                        <div className="space-y-2 max-h-[240px] overflow-y-auto pr-1">
-                          {completedTours.map((tour) => (
-                            <div
-                              key={tour.id}
-                              className="group flex items-start justify-between gap-2 p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 hover:border-blue-600 dark:hover:border-blue-500 transition-colors"
-                            >
-                              <button
-                                type="button"
-                                onClick={() => handleApplyCompletedTour(tour)}
-                                className="flex-1 text-left min-w-0 cursor-pointer"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
-                                    {tour.startPoint} → {tour.endPoint}
-                                  </span>
-                                  <span className="font-mono text-[11px] font-semibold text-blue-700 dark:text-blue-400 shrink-0">
-                                    {tour.busNo}
-                                  </span>
-                                </div>
-                                {tour.routeStops.length > 0 && (
-                                  <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-1 truncate">
-                                    {tour.routeStops.join(' · ')}
-                                  </p>
-                                )}
-                                <div className="flex flex-wrap items-center gap-2 mt-1.5 text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                                  {(tour.departureTime || tour.reachingTime) && (
-                                    <span>
-                                      {tour.departureTime || '--:--'} →{' '}
-                                      {tour.reachingTime || '--:--'}
-                                    </span>
-                                  )}
-                                  <span>
-                                    · {tour.completedCount}× {t.completedTimesLabel}
-                                  </span>
-                                  <span>
-                                    ·{' '}
-                                    {new Date(
-                                      tour.lastCompletedAt
-                                    ).toLocaleDateString()}
-                                  </span>
-                                </div>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleDeleteCompletedTour(tour.id);
-                                }}
-                                aria-label="Delete saved tour"
-                                className="min-w-[34px] min-h-[34px] rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center shrink-0 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
                   {/* 1. Trip & Route Places */}
                   <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
                     <div className="flex items-center justify-between gap-2">
@@ -3237,9 +3354,77 @@ export function OperationsPortal({
               const visibleStoppedAlerts = stoppedAlerts.filter(
                 (a) => !dismissedStoppedKeys[`${a.driverId}:${a.stoppedSince}`]
               );
-              if (visibleStoppedAlerts.length === 0) return null;
+              const visibleTakeoverNotifs = adminNotifications.filter(
+                (n) =>
+                  n.type === 'bus_tour_takeover' &&
+                  !n.read &&
+                  !dismissedTakeoverNotifIds[n.id]
+              );
+              if (
+                visibleStoppedAlerts.length === 0 &&
+                visibleTakeoverNotifs.length === 0
+              ) {
+                return null;
+              }
               return (
                 <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2.5 max-w-md w-[calc(100%-2rem)] sm:w-full">
+                  {visibleTakeoverNotifs.map((notif) => (
+                    <div
+                      key={notif.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        setAdminNotificationsOpen(true);
+                        void handleMarkNotificationRead(notif.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setAdminNotificationsOpen(true);
+                          void handleMarkNotificationRead(notif.id);
+                        }
+                      }}
+                      className="bg-red-600 hover:bg-red-700 text-white border-2 border-red-200 rounded-xl p-4 shadow-2xl cursor-pointer transition-colors"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="flex items-start gap-3 min-w-0 flex-1">
+                          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-white animate-pulse" />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm font-bold leading-snug">
+                              {notif.title ||
+                                `Bus No. ${notif.toBusNo || notif.busNo} started tour of Bus No. ${notif.fromBusNo || ''}`}
+                            </p>
+                            {notif.route && (
+                              <p className="text-xs text-red-100 mt-1 font-medium">
+                                {notif.route} · {notif.driverName} (
+                                {notif.driverId})
+                              </p>
+                            )}
+                            <p className="text-[11px] text-red-100/90 mt-1 underline">
+                              {lang === 'kn'
+                                ? 'ವಿವರಗಳಿಗಾಗಿ ಕ್ಲಿಕ್ ಮಾಡಿ'
+                                : 'Click to view in notifications'}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDismissedTakeoverNotifIds((prev) => ({
+                              ...prev,
+                              [notif.id]: true,
+                            }));
+                            void handleMarkNotificationRead(notif.id);
+                          }}
+                          aria-label={t.close}
+                          className="min-w-[30px] min-h-[30px] rounded-md bg-red-700/80 hover:bg-red-800 flex items-center justify-center text-white shrink-0 cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                   {visibleStoppedAlerts.map((alert) => {
                     const key = `${alert.driverId}:${alert.stoppedSince}`;
                     const liveMins = Math.max(
@@ -3583,22 +3768,22 @@ export function OperationsPortal({
             />
           ) : adminSubView === 'timings' ? (
             (() => {
-              const query = appliedTimingSearch.trim().toLowerCase();
+              const query = appliedTimingSearch.trim();
               const filteredTimings = query
                 ? timings.filter((item) =>
-                    [
-                      item.busNo,
-                      item.route,
-                      item.startPoint,
-                      item.endPoint,
-                      ...item.stops,
-                      item.departureTime,
-                      item.arrivalTime,
-                      item.status,
-                    ]
-                      .join(' ')
-                      .toLowerCase()
-                      .includes(query)
+                    placeMatchesQuery(
+                      [
+                        item.busNo,
+                        item.route,
+                        item.startPoint,
+                        item.endPoint,
+                        ...item.stops,
+                        item.departureTime,
+                        item.arrivalTime,
+                        item.status,
+                      ].join(' '),
+                      query
+                    )
                   )
                 : timings;
 
@@ -3794,7 +3979,7 @@ export function OperationsPortal({
             })()
           ) : adminSubView === 'live' ? (
             (() => {
-              const query = appliedLiveBusSearch.trim().toLowerCase();
+              const query = appliedLiveBusSearch.trim();
               const filteredLiveBuses = query
                 ? liveBuses.filter((bus) => {
                     const hay = [
@@ -3805,10 +3990,8 @@ export function OperationsPortal({
                       bus.startPoint,
                       bus.endPoint,
                       ...(bus.routeStops || []),
-                    ]
-                      .join(' ')
-                      .toLowerCase();
-                    return hay.includes(query);
+                    ].join(' ');
+                    return placeMatchesQuery(hay, query);
                   })
                 : liveBuses;
 
@@ -5422,96 +5605,141 @@ export function OperationsPortal({
               </div>
             ) : (
               <div className="space-y-3 overflow-y-auto pr-1 flex-1">
-                {adminNotifications.map((notif) => (
-                  <div
-                    key={notif.id}
-                    className={`rounded-xl border p-4 transition-colors ${
-                      notif.read
-                        ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
-                        : 'border-blue-300 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-3 mb-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {notif.driverPhoto &&
-                        isSafeDataImageUrl(notif.driverPhoto) ? (
-                          <img
-                            src={notif.driverPhoto}
-                            alt={notif.driverName}
-                            className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                          />
-                        ) : (
-                          <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
-                            <User className="w-5 h-5" />
+                {adminNotifications.map((notif) => {
+                  const isTakeover = notif.type === 'bus_tour_takeover';
+                  return (
+                    <div
+                      key={notif.id}
+                      className={`rounded-xl border p-4 transition-colors ${
+                        isTakeover
+                          ? notif.read
+                            ? 'border-red-300 dark:border-red-900/70 bg-red-50/50 dark:bg-red-950/20'
+                            : 'border-red-500 dark:border-red-600 bg-red-50 dark:bg-red-950/40'
+                          : notif.read
+                          ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
+                          : 'border-blue-300 dark:border-blue-800 bg-blue-50/60 dark:bg-blue-950/30'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-3 mb-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {isTakeover ? (
+                            <div className="w-10 h-10 rounded-full bg-red-600 text-white flex items-center justify-center shrink-0">
+                              <AlertTriangle className="w-5 h-5" />
+                            </div>
+                          ) : notif.driverPhoto &&
+                            isSafeDataImageUrl(notif.driverPhoto) ? (
+                            <img
+                              src={notif.driverPhoto}
+                              alt={notif.driverName}
+                              className="w-10 h-10 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-10 h-10 rounded-full bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
+                              <User className="w-5 h-5" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`text-sm font-bold ${
+                                  isTakeover
+                                    ? 'text-red-700 dark:text-red-300'
+                                    : 'text-slate-900 dark:text-white'
+                                }`}
+                              >
+                                {isTakeover
+                                  ? notif.title ||
+                                    `Bus No. ${notif.toBusNo || notif.busNo} started tour of Bus No. ${notif.fromBusNo || ''}`
+                                  : notif.driverName}
+                              </span>
+                              <span
+                                className={`text-xs font-mono font-semibold ${
+                                  isTakeover
+                                    ? 'text-red-600 dark:text-red-400'
+                                    : 'text-blue-700 dark:text-blue-400'
+                                }`}
+                              >
+                                {notif.driverId} · Bus {notif.busNo}
+                              </span>
+                              {!notif.read && (
+                                <span
+                                  className={`w-2 h-2 rounded-full inline-block ${
+                                    isTakeover ? 'bg-red-600' : 'bg-blue-600'
+                                  }`}
+                                />
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              {new Date(notif.createdAt).toLocaleString()}
+                            </p>
                           </div>
-                        )}
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-sm font-bold text-slate-900 dark:text-white">
-                              {notif.driverName}
-                            </span>
-                            <span className="text-xs font-mono font-semibold text-blue-700 dark:text-blue-400">
-                              {notif.driverId} · Bus {notif.busNo}
-                            </span>
-                            {!notif.read && (
-                              <span className="w-2 h-2 rounded-full bg-blue-600 inline-block" />
-                            )}
-                          </div>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                            {new Date(notif.createdAt).toLocaleString()}
-                          </p>
                         </div>
-                      </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
-                        {!notif.read && (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {!notif.read && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleMarkNotificationRead(notif.id)
+                              }
+                              className="min-h-[32px] px-2.5 py-1 rounded-md text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 cursor-pointer"
+                            >
+                              Read
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() =>
-                              void handleMarkNotificationRead(notif.id)
+                              void handleDeleteNotification(notif.id)
                             }
-                            className="min-h-[32px] px-2.5 py-1 rounded-md text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 cursor-pointer"
+                            aria-label="Delete notification"
+                            className="min-w-[32px] min-h-[32px] rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center cursor-pointer"
                           >
-                            Read
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteNotification(notif.id)}
-                          aria-label="Delete notification"
-                          className="min-w-[32px] min-h-[32px] rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
-                      <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        {t.updatedFieldsLabel}
-                      </p>
-                      {notif.changes.map((ch, idx) => (
-                        <div
-                          key={`${notif.id}-${ch.field}-${idx}`}
-                          className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1.5 first:pt-0 border-t first:border-t-0 border-slate-100 dark:border-slate-800"
-                        >
-                          <span className="font-semibold text-slate-700 dark:text-slate-300">
-                            {ch.label}
-                          </span>
-                          <div className="flex items-center gap-1.5 font-mono">
-                            <span className="line-through text-slate-400">
-                              {ch.oldValue}
-                            </span>
-                            <span className="text-slate-400">→</span>
-                            <span className="font-bold text-emerald-700 dark:text-emerald-400">
-                              {ch.newValue}
-                            </span>
-                          </div>
                         </div>
-                      ))}
+                      </div>
+
+                      {isTakeover ? (
+                        <div className="rounded-lg border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-900 p-3 space-y-1.5 text-xs">
+                          <p className="font-semibold text-red-700 dark:text-red-300">
+                            {notif.message ||
+                              `Bus No. ${notif.toBusNo || notif.busNo} started tour of Bus No. ${notif.fromBusNo || ''}.`}
+                          </p>
+                          <p className="text-slate-600 dark:text-slate-400">
+                            {t.driverName}: {notif.driverName} ({notif.driverId})
+                            {notif.route ? ` · ${notif.route}` : ''}
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            {t.updatedFieldsLabel}
+                          </p>
+                          {notif.changes.map((ch, idx) => (
+                            <div
+                              key={`${notif.id}-${ch.field}-${idx}`}
+                              className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1.5 first:pt-0 border-t first:border-t-0 border-slate-100 dark:border-slate-800"
+                            >
+                              <span className="font-semibold text-slate-700 dark:text-slate-300">
+                                {ch.label}
+                              </span>
+                              <div className="flex items-center gap-1.5 font-mono">
+                                <span className="line-through text-slate-400">
+                                  {ch.oldValue}
+                                </span>
+                                <span className="text-slate-400">→</span>
+                                <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                                  {ch.newValue}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -5646,6 +5874,257 @@ export function OperationsPortal({
           </div>
         </div>
       )}
+      {/* Driver Trips Pop-up Modal (Completed Trips & Available Trips) */}
+      {driver && showCompletedTours &&
+        (() => {
+          const adminAddedTimings = timings.filter(
+            (item) => !item.id.startsWith('bt-drv-')
+          );
+          const q = appliedAvailableTripSearch.trim();
+          const filteredAvailableTimings = q
+            ? adminAddedTimings.filter((item) => {
+                const haystack = [
+                  item.busNo,
+                  item.route,
+                  item.startPoint,
+                  item.endPoint,
+                  ...(item.stops || []),
+                ].join(' ');
+                return placeMatchesQuery(haystack, q);
+              })
+            : adminAddedTimings;
+
+          return (
+            <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-2xl w-full p-5 sm:p-6 shadow-2xl max-h-[86vh] flex flex-col">
+                <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTripsModalTab('completed')}
+                      className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                        tripsModalTab === 'completed'
+                          ? 'bg-blue-700 text-white dark:bg-blue-600'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      <RotateCcw className="w-4 h-4 shrink-0" />
+                      <span>{t.completedTripsTab}</span>
+                      <span className="font-mono text-xs opacity-85 tabular-nums">
+                        ({completedTours.length})
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setTripsModalTab('available')}
+                      className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                        tripsModalTab === 'available'
+                          ? 'bg-blue-700 text-white dark:bg-blue-600'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      <Bus className="w-4 h-4 shrink-0" />
+                      <span>{t.availableTripsTab}</span>
+                      <span className="font-mono text-xs opacity-85 tabular-nums">
+                        ({adminAddedTimings.length})
+                      </span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowCompletedTours(false)}
+                    aria-label={t.close}
+                    className="min-w-[38px] min-h-[38px] rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                {tripsModalTab === 'completed' ? (
+                  <div className="flex-1 flex flex-col min-h-0">
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
+                      {t.completedToursHint}
+                    </p>
+                    {completedTours.length === 0 ? (
+                      <div className="py-12 text-center">
+                        <RotateCcw className="w-8 h-8 text-slate-300 dark:text-slate-700 mx-auto mb-2" />
+                        <p className="text-sm text-slate-500 dark:text-slate-400">
+                          {t.noCompletedTours}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 overflow-y-auto pr-1 flex-1">
+                        {completedTours.map((tour) => (
+                          <div
+                            key={tour.id}
+                            className="group flex items-start justify-between gap-2 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 hover:border-blue-600 dark:hover:border-blue-500 transition-colors"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => handleApplyCompletedTour(tour)}
+                              className="flex-1 text-left min-w-0 cursor-pointer"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                                  {tour.startPoint} → {tour.endPoint}
+                                </span>
+                                <span className="font-mono text-xs font-semibold text-blue-700 dark:text-blue-400 shrink-0">
+                                  {tour.busNo}
+                                </span>
+                              </div>
+                              {tour.routeStops.length > 0 && (
+                                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 truncate">
+                                  {tour.routeStops.join(' · ')}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-2 mt-1.5 text-xs font-mono text-slate-500 dark:text-slate-400">
+                                {(tour.departureTime || tour.reachingTime) && (
+                                  <span>
+                                    {tour.departureTime || '--:--'} →{' '}
+                                    {tour.reachingTime || '--:--'}
+                                  </span>
+                                )}
+                                <span>
+                                  · {tour.completedCount}× {t.completedTimesLabel}
+                                </span>
+                                <span>
+                                  ·{' '}
+                                  {new Date(
+                                    tour.lastCompletedAt
+                                  ).toLocaleDateString()}
+                                </span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDeleteCompletedTour(tour.id);
+                              }}
+                              aria-label="Delete saved tour"
+                              className="min-w-[34px] min-h-[34px] rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex-1 flex flex-col min-h-0">
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
+                      {t.availableTripsHint}
+                    </p>
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        setAppliedAvailableTripSearch(availableTripSearchInput);
+                      }}
+                      className="flex flex-wrap items-center gap-2 mb-3"
+                    >
+                      <div className="relative flex-1 min-w-[200px]">
+                        <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          autoComplete="off"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          value={availableTripSearchInput}
+                          onChange={(e) => {
+                            const val = applyKannadaInput(e.target.value);
+                            setAvailableTripSearchInput(val);
+                            setAppliedAvailableTripSearch(val);
+                          }}
+                          placeholder={t.searchTripsPlaceholder}
+                          className="w-full min-h-[42px] pl-9 pr-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="min-h-[42px] px-4 py-2 bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Search className="w-4 h-4" />
+                        <span>{t.searchBtn}</span>
+                      </button>
+                      {(availableTripSearchInput || appliedAvailableTripSearch) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAvailableTripSearchInput('');
+                            setAppliedAvailableTripSearch('');
+                          }}
+                          className="min-h-[42px] px-3 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-lg cursor-pointer"
+                        >
+                          {t.clearBtn}
+                        </button>
+                      )}
+                    </form>
+
+                    {adminAddedTimings.length === 0 ? (
+                      <div className="py-12 text-center">
+                        <Bus className="w-8 h-8 text-slate-300 dark:text-slate-700 mx-auto mb-2" />
+                        <p className="text-sm text-slate-500 dark:text-slate-400">
+                          {t.noAvailableTrips}
+                        </p>
+                      </div>
+                    ) : filteredAvailableTimings.length === 0 ? (
+                      <div className="py-12 text-center">
+                        <Search className="w-8 h-8 text-slate-300 dark:text-slate-700 mx-auto mb-2" />
+                        <p className="text-sm text-slate-500 dark:text-slate-400">
+                          {t.noMatchingAvailableTrips}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="space-y-2.5 overflow-y-auto pr-1 flex-1">
+                        {filteredAvailableTimings.map((item) => (
+                          <div
+                            key={item.id}
+                            className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-xs font-bold px-2 py-0.5 rounded bg-blue-100 dark:bg-blue-950 text-blue-800 dark:text-blue-300">
+                                  Bus {item.busNo}
+                                </span>
+                                <span className="text-sm font-bold text-slate-900 dark:text-white">
+                                  {item.startPoint} → {item.endPoint}
+                                </span>
+                                <span className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                                  {item.departureTime} → {item.arrivalTime}
+                                </span>
+                              </div>
+                              {item.stops && item.stops.length > 0 && (
+                                <p className="text-xs text-slate-600 dark:text-slate-400 mt-1">
+                                  {t.stopsVia}: {item.stops.join(' · ')}
+                                </p>
+                              )}
+                              <div className="flex flex-wrap items-center gap-2 mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                                <span>{item.status}</span>
+                                {item.frequency && <span>· {item.frequency}</span>}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => handleStartAvailableTour(item)}
+                              className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white text-xs sm:text-sm font-semibold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer whitespace-nowrap"
+                            >
+                              <Play className="w-3.5 h-3.5" />
+                              <span>{t.startTourBtn}</span>
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
     </div>
   );
 }

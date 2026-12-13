@@ -205,6 +205,13 @@ export interface Translations {
   quickStopsLabel: string;
   manualLocationNotFound: string;
   tapMapToSetLocationHint: string;
+  completedTripsTab: string;
+  availableTripsTab: string;
+  startTourBtn: string;
+  availableTripsHint: string;
+  noAvailableTrips: string;
+  noMatchingAvailableTrips: string;
+  searchTripsPlaceholder: string;
   incidentLabels: Record<BusIncidentStatus, string>;
 }
 
@@ -436,6 +443,14 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     manualLocationNotFound:
       'Could not find that place on the map. Try adding city/district name or click directly on the map.',
     tapMapToSetLocationHint: 'Tap anywhere on the map to set your location',
+    completedTripsTab: 'Completed Trips',
+    availableTripsTab: 'Available Trips',
+    startTourBtn: 'Start Tour',
+    availableTripsHint:
+      'Choose any Admin-scheduled bus timing below and click Start Tour to auto-fill all route details.',
+    noAvailableTrips: 'No bus timings added by Admin yet.',
+    noMatchingAvailableTrips: 'No bus timings match your search.',
+    searchTripsPlaceholder: 'Search by Bus No., route, or stop...',
     incidentLabels: {
       Normal: 'Normal',
       Delayed: 'Delayed',
@@ -674,6 +689,14 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     manualLocationNotFound:
       'ನಕ್ಷೆಯಲ್ಲಿ ಆ ಸ್ಥಳ ಪತ್ತೆಯಾಗಲಿಲ್ಲ. ನಗರದ ಹೆಸರನ್ನು ಸೇರಿಸಿ ಅಥವಾ ನೇರವಾಗಿ ನಕ್ಷೆಯ ಮೇಲೆ ಒತ್ತಿರಿ.',
     tapMapToSetLocationHint: 'ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಹೊಂದಿಸಲು ನಕ್ಷೆಯ ಮೇಲೆ ಎಲ್ಲಿಯಾದರೂ ಒತ್ತಿರಿ',
+    completedTripsTab: 'ಪೂರ್ಣಗೊಂಡ ಟ್ರಿಪ್‌ಗಳು',
+    availableTripsTab: 'ಲಭ್ಯವಿರುವ ಟ್ರಿಪ್‌ಗಳು',
+    startTourBtn: 'ಟೂರ್ ಪ್ರಾರಂಭಿಸಿ',
+    availableTripsHint:
+      'ಅಡ್ಮಿನ್ ಸೇರಿಸಿದ ವೇಳಾಪಟ್ಟಿಯನ್ನು ಆಯ್ಕೆಮಾಡಿ ಮತ್ತು ವಿವರಗಳನ್ನು ಸ್ವಯಂಚಾಲಿತವಾಗಿ ತುಂಬಲು "ಟೂರ್ ಪ್ರಾರಂಭಿಸಿ" ಒತ್ತಿರಿ.',
+    noAvailableTrips: 'ಅಡ್ಮಿನ್ ಇನ್ನೂ ಯಾವುದೇ ಬಸ್ ವೇಳಾಪಟ್ಟಿಗಳನ್ನು ಸೇರಿಸಿಲ್ಲ.',
+    noMatchingAvailableTrips: 'ನಿಮ್ಮ ಹುಡುಕಾಟಕ್ಕೆ ಯಾವುದೇ ವೇಳಾಪಟ್ಟಿ ಕಂಡುಬಂದಿಲ್ಲ.',
+    searchTripsPlaceholder: 'ಬಸ್ ಸಂಖ್ಯೆ, ಮಾರ್ಗ ಅಥವಾ ನಿಲ್ದಾಣ ಹುಡುಕಿ...',
     incidentLabels: {
       Normal: 'ಸಾಮಾನ್ಯ',
       Delayed: 'ವಿಳಂಬ',

@@ -38,6 +38,7 @@ import {
   formatEtaText,
   geocodePlace,
   haversineDistanceKm,
+  placeMatchesQuery,
   reverseGeocode,
 } from '../utils/geo';
 import { transliterateToKannada } from '../utils/kannada';
@@ -325,15 +326,13 @@ export function UserPortal({
   // Strict Passing-Through Filtering when Destination is searched:
   // If user searches a destination AND user location is provided, ONLY show buses passing through userLocationQuery on the way to destinationQuery!
   const filteredTimings = useMemo(() => {
-    const fromQ = userLocationQuery.trim().toLowerCase();
-    const destQ = destinationQuery.trim().toLowerCase();
+    const fromQ = userLocationQuery.trim();
+    const destQ = destinationQuery.trim();
 
     return timings.filter((t) => {
       if (statusFilter !== 'All' && t.status !== statusFilter) return false;
 
-      const orderedStops = [t.startPoint, ...t.stops, t.endPoint].map((s) =>
-        s.toLowerCase()
-      );
+      const orderedStops = [t.startPoint, ...t.stops, t.endPoint];
 
       // When searching a destination:
       if (destQ) {
@@ -341,9 +340,11 @@ export function UserPortal({
         if (!fromQ) {
           return false;
         }
-        const fromIndex = orderedStops.findIndex((s) => s.includes(fromQ));
+        const fromIndex = orderedStops.findIndex((s) =>
+          placeMatchesQuery(s, fromQ)
+        );
         const destIndex = orderedStops.findIndex(
-          (s, idx) => idx > fromIndex && s.includes(destQ)
+          (s, idx) => idx > fromIndex && placeMatchesQuery(s, destQ)
         );
         return fromIndex !== -1 && destIndex !== -1 && fromIndex < destIndex;
       }
@@ -351,9 +352,9 @@ export function UserPortal({
       // If only User Location is entered (no destination yet), show buses passing through User Location or matching Bus No. / Route
       if (fromQ) {
         return (
-          t.busNo.toLowerCase().includes(fromQ) ||
-          t.route.toLowerCase().includes(fromQ) ||
-          orderedStops.some((s) => s.includes(fromQ))
+          placeMatchesQuery(t.busNo, fromQ) ||
+          placeMatchesQuery(t.route, fromQ) ||
+          orderedStops.some((s) => placeMatchesQuery(s, fromQ))
         );
       }
 
@@ -373,7 +374,7 @@ export function UserPortal({
     destinationQuery.trim().length > 0 && userLocationQuery.trim().length === 0;
 
   const enrichedLiveBuses = useMemo(() => {
-    const q = routeQuery.trim().toLowerCase();
+    const q = routeQuery.trim();
     const matching = liveBuses.filter((b) => {
       if (!q) return true;
       const haystack = [
@@ -382,10 +383,8 @@ export function UserPortal({
         b.endPoint,
         ...b.routeStops,
         b.driverName,
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(q);
+      ].join(' ');
+      return placeMatchesQuery(haystack, q);
     });
 
     return matching.sort((a, b) => b.updatedAt - a.updatedAt);

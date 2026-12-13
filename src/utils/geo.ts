@@ -91,13 +91,36 @@ export function formatEtaText(minutes: number): string {
   return mins > 0 ? `${hrs} hr ${mins} min` : `${hrs} hr`;
 }
 
+const INDIA_BOUNDS = {
+  minLat: 6.4,
+  maxLat: 37.6,
+  minLng: 68.0,
+  maxLng: 97.5,
+};
+
+const INDIA_VIEWBOX = `${INDIA_BOUNDS.minLng},${INDIA_BOUNDS.maxLat},${INDIA_BOUNDS.maxLng},${INDIA_BOUNDS.minLat}`;
+
+export function isCoordinateInIndia(lat: number, lng: number): boolean {
+  return (
+    !Number.isNaN(lat) &&
+    !Number.isNaN(lng) &&
+    lat >= INDIA_BOUNDS.minLat &&
+    lat <= INDIA_BOUNDS.maxLat &&
+    lng >= INDIA_BOUNDS.minLng &&
+    lng <= INDIA_BOUNDS.maxLng
+  );
+}
+
 export async function reverseGeocode(
   lat: number,
   lng: number
 ): Promise<string> {
+  if (!isCoordinateInIndia(lat, lng)) {
+    return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+  }
   try {
     const res = await fetch(
-      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&lat=${encodeURIComponent(
         lat
       )}&lon=${encodeURIComponent(lng)}`,
       { headers: { Accept: 'application/json' } }
@@ -105,6 +128,12 @@ export async function reverseGeocode(
     if (!res.ok) return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
     const data = await res.json();
     const addr = data.address || {};
+    if (
+      addr.country_code &&
+      String(addr.country_code).toLowerCase() !== 'in'
+    ) {
+      return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+    }
     const parts = [
       addr.neighbourhood || addr.suburb || addr.road || addr.village,
       addr.city || addr.town || addr.county || addr.state,
@@ -118,45 +147,113 @@ export async function reverseGeocode(
   }
 }
 
+function expandSilentPlaceAliases(query: string): string {
+  return query.replace(/\bb\.?\s*c\.?\s*road\b/gi, 'Bantwal Cross Road');
+}
+
+export function normalizePlaceForMatch(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/\bb\.?\s*c\.?\s*road\b/gi, 'bantwal cross road')
+    .replace(/\s+/g, ' ');
+}
+
+export function placeMatchesQuery(haystack: string, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const h = haystack.toLowerCase();
+  if (h.includes(q)) return true;
+  const normQ = normalizePlaceForMatch(q);
+  const normH = normalizePlaceForMatch(h);
+  return normH.includes(normQ);
+}
+
+async function queryNominatimInIndia(
+  searchQuery: string,
+  displayLabel: string,
+  viewbox: string
+): Promise<{ lat: number; lng: number; label: string } | null> {
+  const params = new URLSearchParams({
+    format: 'jsonv2',
+    q: searchQuery,
+    countrycodes: 'in',
+    addressdetails: '1',
+    viewbox,
+    bounded: '1',
+    limit: '5',
+  });
+  const res = await fetch(
+    `https://nominatim.openstreetmap.org/search?${params.toString()}`,
+    { headers: { Accept: 'application/json' } }
+  );
+  if (!res.ok) return null;
+  const list = (await res.json()) as Array<{
+    lat: string;
+    lon: string;
+    display_name?: string;
+    address?: { country_code?: string };
+  }>;
+  if (!Array.isArray(list) || list.length === 0) return null;
+
+  for (const item of list) {
+    const cc = item.address?.country_code
+      ? String(item.address.country_code).toLowerCase()
+      : null;
+    if (cc && cc !== 'in') continue;
+    const lat = Number(item.lat);
+    const lng = Number(item.lon);
+    if (!isCoordinateInIndia(lat, lng)) continue;
+    return {
+      lat,
+      lng,
+      label: displayLabel,
+    };
+  }
+  return null;
+}
+
 export async function geocodePlace(
   query: string,
   near?: { lat: number; lng: number } | null
 ): Promise<{ lat: number; lng: number; label: string } | null> {
   const trimmed = query.trim();
   if (!trimmed) return null;
+  const searchQuery = expandSilentPlaceAliases(trimmed);
   try {
-    const params = new URLSearchParams({
-      format: 'jsonv2',
-      q: trimmed,
-      limit: '1',
-    });
-    if (near) {
+    if (near && isCoordinateInIndia(near.lat, near.lng)) {
       const d = 0.6;
-      params.set(
-        'viewbox',
-        `${near.lng - d},${near.lat + d},${near.lng + d},${near.lat - d}`
+      const minLng = Math.max(INDIA_BOUNDS.minLng, near.lng - d);
+      const maxLng = Math.min(INDIA_BOUNDS.maxLng, near.lng + d);
+      const minLat = Math.max(INDIA_BOUNDS.minLat, near.lat - d);
+      const maxLat = Math.min(INDIA_BOUNDS.maxLat, near.lat + d);
+      const localViewbox = `${minLng},${maxLat},${maxLng},${minLat}`;
+      const localMatch = await queryNominatimInIndia(
+        searchQuery,
+        query,
+        localViewbox
       );
+      if (localMatch) return localMatch;
+      if (searchQuery !== trimmed) {
+        const fallbackLocal = await queryNominatimInIndia(
+          trimmed,
+          query,
+          localViewbox
+        );
+        if (fallbackLocal) return fallbackLocal;
+      }
     }
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?${params.toString()}`,
-      { headers: { Accept: 'application/json' } }
+
+    const indiaMatch = await queryNominatimInIndia(
+      searchQuery,
+      query,
+      INDIA_VIEWBOX
     );
-    if (!res.ok) return null;
-    const list = (await res.json()) as Array<{
-      lat: string;
-      lon: string;
-      display_name?: string;
-    }>;
-    if (!Array.isArray(list) || list.length === 0) return null;
-    const item = list[0];
-    const lat = Number(item.lat);
-    const lng = Number(item.lon);
-    if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
-    return {
-      lat,
-      lng,
-      label: trimmed,
-    };
+    if (indiaMatch) return indiaMatch;
+    if (searchQuery !== trimmed) {
+      return await queryNominatimInIndia(trimmed, query, INDIA_VIEWBOX);
+    }
+    return null;
   } catch {
     return null;
   }

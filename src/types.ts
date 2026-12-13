@@ -204,12 +204,18 @@ export interface ProfileChangeItem {
 
 export interface AdminNotification {
   id: string;
-  type: 'driver_profile_updated';
+  type: 'driver_profile_updated' | 'bus_tour_takeover';
   driverId: string;
   driverName: string;
   busNo: string;
   driverPhoto?: string;
   changes: ProfileChangeItem[];
+  title?: string;
+  message?: string;
+  fromBusNo?: string;
+  toBusNo?: string;
+  route?: string;
+  severity?: 'red' | 'info';
   createdAt: number;
   read: boolean;
 }

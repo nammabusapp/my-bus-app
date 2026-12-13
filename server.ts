@@ -125,12 +125,18 @@ interface ProfileChangeItem {
 
 interface AdminNotification {
   id: string;
-  type: 'driver_profile_updated';
+  type: 'driver_profile_updated' | 'bus_tour_takeover';
   driverId: string;
   driverName: string;
   busNo: string;
   driverPhoto?: string;
   changes: ProfileChangeItem[];
+  title?: string;
+  message?: string;
+  fromBusNo?: string;
+  toBusNo?: string;
+  route?: string;
+  severity?: 'red' | 'info';
   createdAt: number;
   read: boolean;
 }
@@ -181,6 +187,15 @@ interface PendingStopNotice {
   stoppedAt: number;
 }
 
+interface ActiveDeviceSession {
+  accountKey: string;
+  sessionId: string;
+  deviceId: string;
+  tabId: string;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
 interface StoreData {
   timings: BusTiming[];
   drivers: DriverAccount[];
@@ -190,6 +205,8 @@ interface StoreData {
   pendingStopNotices: Record<string, PendingStopNotice>;
   adminNotifications: AdminNotification[];
   driverNotifications: DriverNotification[];
+  activeDriverSessions: Record<string, ActiveDeviceSession>;
+  activeAdminSessions: Record<string, ActiveDeviceSession>;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -436,7 +453,12 @@ function formatDateKey(date: Date): string {
 }
 
 function normalizePlaceKey(value: string): string {
-  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+  return value
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase()
+    .replace(/\bb\.?\s*c\.?\s*road\b/gi, 'bantwal cross road')
+    .replace(/\s+/g, ' ');
 }
 
 function normalizeBusKey(value: string): string {
@@ -508,6 +530,8 @@ function loadStore(): StoreData {
         pendingStopNotices: {},
         adminNotifications: [],
         driverNotifications: [],
+        activeDriverSessions: {},
+        activeAdminSessions: {},
       };
       fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
       return initial;
@@ -540,6 +564,18 @@ function loadStore(): StoreData {
     const driverNotifications = Array.isArray(parsed.driverNotifications)
       ? parsed.driverNotifications
       : [];
+    const activeDriverSessions =
+      parsed.activeDriverSessions &&
+      typeof parsed.activeDriverSessions === 'object' &&
+      !Array.isArray(parsed.activeDriverSessions)
+        ? parsed.activeDriverSessions
+        : {};
+    const activeAdminSessions =
+      parsed.activeAdminSessions &&
+      typeof parsed.activeAdminSessions === 'object' &&
+      !Array.isArray(parsed.activeAdminSessions)
+        ? parsed.activeAdminSessions
+        : {};
     return {
       timings,
       drivers,
@@ -549,6 +585,8 @@ function loadStore(): StoreData {
       pendingStopNotices,
       adminNotifications,
       driverNotifications,
+      activeDriverSessions,
+      activeAdminSessions,
     };
   } catch {
     return {
@@ -560,6 +598,8 @@ function loadStore(): StoreData {
       pendingStopNotices: {},
       adminNotifications: [],
       driverNotifications: [],
+      activeDriverSessions: {},
+      activeAdminSessions: {},
     };
   }
 }
@@ -783,16 +823,131 @@ async function deleteDriverInSupabase(driverId: string) {
   }
 }
 
-async function syncLiveBusToSupabase(bus: LiveBus) {
-  if (!supabase || !isSupabaseActiveNow()) return;
+const LIVE_BUS_SUPABASE_MIN_INTERVAL_MS = 3500;
+const liveBusSyncInFlight = new Set<string>();
+const liveBusPendingLatest = new Map<string, LiveBus>();
+const liveBusLastSyncedAt = new Map<string, number>();
+const liveBusLastRouteSig = new Map<string, string>();
+const liveBusSyncedOnce = new Set<string>();
+const liveBusSyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const liveBusStoppedSet = new Set<string>();
+let lastLiveBusTimeoutWarnAt = 0;
+
+function compactRouteCoordinates(
+  coords?: [number, number][],
+  maxPoints = 100
+): [number, number][] {
+  if (!Array.isArray(coords) || coords.length === 0) return [];
+  const valid: [number, number][] = [];
+  for (const pt of coords) {
+    if (
+      Array.isArray(pt) &&
+      pt.length >= 2 &&
+      typeof pt[0] === 'number' &&
+      typeof pt[1] === 'number' &&
+      Number.isFinite(pt[0]) &&
+      Number.isFinite(pt[1])
+    ) {
+      valid.push([
+        Math.round(pt[0] * 100000) / 100000,
+        Math.round(pt[1] * 100000) / 100000,
+      ]);
+    }
+  }
+  if (valid.length <= maxPoints) return valid;
+  const sampled: [number, number][] = [valid[0]];
+  const step = (valid.length - 1) / (maxPoints - 1);
+  for (let i = 1; i < maxPoints - 1; i++) {
+    sampled.push(valid[Math.round(i * step)]);
+  }
+  sampled.push(valid[valid.length - 1]);
+  return sampled;
+}
+
+function isStatementTimeoutError(msg?: string): boolean {
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('statement timeout') ||
+    lower.includes('canceling statement')
+  );
+}
+
+function normalizeLiveDriverKey(driverId: string): string {
+  return String(driverId || '').trim().toUpperCase();
+}
+
+function getDriverIdVariants(driverId: string): string[] {
+  const trimmed = String(driverId || '').trim();
+  return Array.from(
+    new Set([trimmed, trimmed.toUpperCase(), trimmed.toLowerCase()].filter(Boolean))
+  );
+}
+
+function scheduleLiveBusSyncFlush(driverId: string, immediate: boolean) {
+  if (
+    liveBusStoppedSet.has(normalizeLiveDriverKey(driverId)) ||
+    liveBusSyncInFlight.has(driverId)
+  ) {
+    return;
+  }
+  const existingTimer = liveBusSyncTimers.get(driverId);
+  if (immediate && existingTimer) {
+    clearTimeout(existingTimer);
+    liveBusSyncTimers.delete(driverId);
+  }
+  if (liveBusSyncTimers.has(driverId)) {
+    return;
+  }
+
+  const lastAt = liveBusLastSyncedAt.get(driverId) || 0;
+  const elapsed = Date.now() - lastAt;
+  const waitMs = immediate
+    ? 0
+    : Math.max(0, LIVE_BUS_SUPABASE_MIN_INTERVAL_MS - elapsed);
+
+  if (waitMs === 0) {
+    void flushLiveBusSync(driverId);
+    return;
+  }
+
+  const timer = setTimeout(() => {
+    liveBusSyncTimers.delete(driverId);
+    void flushLiveBusSync(driverId);
+  }, waitMs);
+  liveBusSyncTimers.set(driverId, timer);
+}
+
+async function flushLiveBusSync(driverId: string): Promise<void> {
+  if (
+    !supabase ||
+    !isSupabaseActiveNow() ||
+    liveBusStoppedSet.has(normalizeLiveDriverKey(driverId)) ||
+    liveBusSyncInFlight.has(driverId)
+  ) {
+    return;
+  }
+
+  const bus = liveBusPendingLatest.get(driverId);
+  if (!bus) return;
+  liveBusPendingLatest.delete(driverId);
+
+  liveBusSyncInFlight.add(driverId);
+  let hitTimeout = false;
+
   try {
-    const { error } = await supabase.from('live_buses').upsert({
-      driver_id: bus.driverId,
-      driver_name: bus.driverName,
-      bus_no: bus.busNo,
-      start_point: bus.startPoint,
-      end_point: bus.endPoint,
-      route_stops: bus.routeStops,
+    const compactedCoords = compactRouteCoordinates(bus.routeCoordinates);
+    const firstPt = compactedCoords[0]?.join(',') || '';
+    const lastPt =
+      compactedCoords[compactedCoords.length - 1]?.join(',') || '';
+    const routeSig = `${bus.driverName}|${bus.busNo}|${bus.startPoint}|${
+      bus.endPoint
+    }|${bus.routeStops.join(',')}|${compactedCoords.length}|${firstPt}|${lastPt}`;
+    const canLeanUpdate =
+      liveBusSyncedOnce.has(driverId) &&
+      liveBusLastRouteSig.get(driverId) === routeSig;
+
+    const scalarFields = {
       lat: bus.lat,
       lng: bus.lng,
       heading: bus.heading,
@@ -800,25 +955,154 @@ async function syncLiveBusToSupabase(bus: LiveBus) {
       direction_text: bus.directionText,
       bus_status: bus.busStatus,
       status_note: bus.statusNote || '',
-      route_coordinates: bus.routeCoordinates || [],
       is_active: true,
       updated_at: new Date(bus.updatedAt).toISOString(),
-    });
-    if (error && !markSupabaseUnavailableIfNetworkError(error)) {
-      console.warn('Supabase live_buses upsert error:', error.message);
+    };
+
+    if (canLeanUpdate) {
+      const { data: updatedRows, error: updateErr } = await supabase
+        .from('live_buses')
+        .update(scalarFields)
+        .eq('driver_id', bus.driverId)
+        .select('driver_id');
+
+      if (!updateErr && Array.isArray(updatedRows) && updatedRows.length > 0) {
+        return;
+      }
+      if (updateErr) {
+        if (markSupabaseUnavailableIfNetworkError(updateErr)) return;
+        if (isStatementTimeoutError(updateErr.message)) {
+          hitTimeout = true;
+          if (Date.now() - lastLiveBusTimeoutWarnAt > 30_000) {
+            lastLiveBusTimeoutWarnAt = Date.now();
+            console.warn(
+              'Supabase live_buses update statement timeout; backing off sync interval.'
+            );
+          }
+          return;
+        }
+      }
     }
+
+    const { error } = await supabase.from('live_buses').upsert(
+      {
+        driver_id: bus.driverId,
+        driver_name: bus.driverName,
+        bus_no: bus.busNo,
+        start_point: bus.startPoint,
+        end_point: bus.endPoint,
+        route_stops: bus.routeStops,
+        route_coordinates: compactedCoords,
+        ...scalarFields,
+      },
+      { onConflict: 'driver_id' }
+    );
+
+    if (!error) {
+      liveBusSyncedOnce.add(driverId);
+      liveBusLastRouteSig.set(driverId, routeSig);
+      return;
+    }
+
+    if (markSupabaseUnavailableIfNetworkError(error)) return;
+    if (isStatementTimeoutError(error.message)) {
+      hitTimeout = true;
+      // Fallback: try updating scalar telemetry only (without large jsonb/array rewrites)
+      const { error: leanErr } = await supabase
+        .from('live_buses')
+        .update(scalarFields)
+        .eq('driver_id', bus.driverId);
+      if (!leanErr) {
+        liveBusSyncedOnce.add(driverId);
+        return;
+      }
+      if (Date.now() - lastLiveBusTimeoutWarnAt > 30_000) {
+        lastLiveBusTimeoutWarnAt = Date.now();
+        console.warn(
+          'Supabase live_buses upsert error:',
+          error.message
+        );
+      }
+      return;
+    }
+
+    console.warn('Supabase live_buses upsert error:', error.message);
   } catch (err) {
     markSupabaseUnavailableIfNetworkError(err);
+  } finally {
+    liveBusSyncInFlight.delete(driverId);
+    liveBusLastSyncedAt.set(
+      driverId,
+      hitTimeout ? Date.now() + 4500 : Date.now()
+    );
+    const idNorm = normalizeLiveDriverKey(driverId);
+    if (liveBusStoppedSet.has(idNorm) && supabase && isSupabaseActiveNow()) {
+      const variants = getDriverIdVariants(driverId);
+      if (variants.length > 0) {
+        void supabase
+          .from('live_buses')
+          .update({ is_active: false, updated_at: new Date().toISOString() })
+          .in('driver_id', variants)
+          .then(() => {}, () => {});
+      }
+    } else if (
+      !liveBusStoppedSet.has(idNorm) &&
+      liveBusPendingLatest.has(driverId)
+    ) {
+      scheduleLiveBusSyncFlush(driverId, false);
+    }
   }
 }
 
-async function stopLiveBusInSupabase(driverId: string) {
+async function syncLiveBusToSupabase(bus: LiveBus, immediate = false) {
   if (!supabase || !isSupabaseActiveNow()) return;
+  const driverId = bus.driverId;
+  const idNorm = normalizeLiveDriverKey(driverId);
+  liveBusStoppedSet.delete(driverId);
+  liveBusStoppedSet.delete(idNorm);
+  const prevPending = liveBusPendingLatest.get(driverId);
+  const routeOrStatusChanged =
+    !liveBusSyncedOnce.has(driverId) ||
+    (prevPending &&
+      (prevPending.busStatus !== bus.busStatus ||
+        prevPending.startPoint !== bus.startPoint ||
+        prevPending.endPoint !== bus.endPoint));
+  liveBusPendingLatest.set(driverId, bus);
+  scheduleLiveBusSyncFlush(driverId, immediate || Boolean(routeOrStatusChanged));
+}
+
+async function stopLiveBusInSupabase(driverId: string) {
+  const idNorm = normalizeLiveDriverKey(driverId);
+  liveBusStoppedSet.add(driverId);
+  if (idNorm) liveBusStoppedSet.add(idNorm);
+
+  for (const key of Array.from(liveBusPendingLatest.keys())) {
+    if (normalizeLiveDriverKey(key) === idNorm) {
+      liveBusPendingLatest.delete(key);
+    }
+  }
+  for (const key of Array.from(liveBusSyncedOnce.values())) {
+    if (normalizeLiveDriverKey(key) === idNorm) {
+      liveBusSyncedOnce.delete(key);
+      liveBusLastRouteSig.delete(key);
+    }
+  }
+  for (const [key, timer] of Array.from(liveBusSyncTimers.entries())) {
+    if (normalizeLiveDriverKey(key) === idNorm) {
+      clearTimeout(timer);
+      liveBusSyncTimers.delete(key);
+    }
+  }
+
+  if (!supabase || !isSupabaseActiveNow()) return;
+  const variants = getDriverIdVariants(driverId);
+  if (variants.length === 0) return;
+
   try {
     const { error } = await supabase
       .from('live_buses')
       .update({ is_active: false, updated_at: new Date().toISOString() })
-      .eq('driver_id', driverId);
+      .in('driver_id', variants);
     if (error && !markSupabaseUnavailableIfNetworkError(error)) {
       console.warn('Supabase live_buses stop error:', error.message);
     }
@@ -1021,9 +1305,83 @@ async function bootstrap() {
     driverId?: string;
     authenticatedDriverId?: string;
     authenticatedAdmin?: boolean;
+    authenticatedAdminEmail?: string;
+    sessionTokenId?: string;
+    deviceId?: string;
+    tabId?: string;
   }
 
   const clients = new Set<ClientMeta>();
+
+  const SESSION_IDLE_TTL_MS = 10 * 60 * 1000;
+
+  function hasLiveWsForSession(sessionTokenId: string): boolean {
+    if (!sessionTokenId) return false;
+    for (const c of clients) {
+      if (
+        c.ws.readyState === WebSocket.OPEN &&
+        c.sessionTokenId === sessionTokenId
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isSessionActive(session: ActiveDeviceSession | undefined): boolean {
+    if (!session) return false;
+    if (hasLiveWsForSession(session.sessionId)) return true;
+    return Date.now() - session.lastSeenAt < SESSION_IDLE_TTL_MS;
+  }
+
+  function checkSingleDeviceSession(
+    sessionsMap: Record<string, ActiveDeviceSession>,
+    accountKey: string,
+    reqDeviceId: string,
+    reqTabId: string
+  ): { allowed: true } | { allowed: false; reason: 'another_device' | 'another_tab' } {
+    const existing = sessionsMap[accountKey];
+    if (!existing) return { allowed: true };
+    if (!isSessionActive(existing)) {
+      delete sessionsMap[accountKey];
+      saveStore(store);
+      return { allowed: true };
+    }
+    if (existing.deviceId !== reqDeviceId) {
+      return { allowed: false, reason: 'another_device' };
+    }
+    if (
+      reqTabId &&
+      existing.tabId &&
+      existing.tabId !== reqTabId &&
+      hasLiveWsForSession(existing.sessionId)
+    ) {
+      return { allowed: false, reason: 'another_tab' };
+    }
+    return { allowed: true };
+  }
+
+  function invalidateSocketsForSession(
+    sessionTokenId: string,
+    role: 'driver' | 'admin'
+  ) {
+    if (!sessionTokenId) return;
+    for (const c of clients) {
+      if (c.sessionTokenId === sessionTokenId) {
+        c.sessionTokenId = undefined;
+        if (role === 'driver') {
+          c.authenticatedDriverId = undefined;
+          c.driverId = undefined;
+        } else {
+          c.authenticatedAdmin = false;
+          c.authenticatedAdminEmail = undefined;
+        }
+        if (c.ws.readyState === WebSocket.OPEN) {
+          c.ws.send(JSON.stringify({ type: 'auth:invalid', role }));
+        }
+      }
+    }
+  }
 
   async function refreshDriverFromDatabase(
     driverId: string
@@ -1314,6 +1672,9 @@ async function bootstrap() {
   let lastBroadcastStoppedKey = '';
 
   async function resolvePlaceNameServer(lat: number, lng: number): Promise<string> {
+    if (lat < 6.4 || lat > 37.6 || lng < 68.0 || lng > 97.5) {
+      return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+    }
     const cacheKey = `${lat.toFixed(4)},${lng.toFixed(4)}`;
     const cached = geocodePlaceCache.get(cacheKey);
     if (cached) return cached;
@@ -1322,7 +1683,7 @@ async function bootstrap() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 4500);
       const res = await fetch(
-        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&lat=${encodeURIComponent(
           lat
         )}&lon=${encodeURIComponent(lng)}`,
         {
@@ -1340,6 +1701,12 @@ async function bootstrap() {
           display_name?: string;
         };
         const addr = data.address || {};
+        if (
+          addr.country_code &&
+          String(addr.country_code).toLowerCase() !== 'in'
+        ) {
+          return `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+        }
         const parts = [
           addr.neighbourhood ||
             addr.suburb ||
@@ -1808,7 +2175,13 @@ async function bootstrap() {
     ) {
       recordLivePunctualityLog(updated);
     }
-    void syncLiveBusToSupabase(updated);
+    const immediateSync =
+      !prev ||
+      prev.busStatus !== updated.busStatus ||
+      prev.startPoint !== updated.startPoint ||
+      prev.endPoint !== updated.endPoint ||
+      prev.routeStops.length !== updated.routeStops.length;
+    void syncLiveBusToSupabase(updated, immediateSync);
     broadcast({ type: 'bus:update', bus: updated });
     broadcastStats();
     broadcastStoppedAlertsToAdmins();
@@ -1938,6 +2311,92 @@ async function bootstrap() {
     broadcast({ type: 'timings:updated', timings: store.timings });
     broadcastStats();
     return { created: true, timing: createdTiming };
+  }
+
+  function handleTourTakeoverIfNeeded(params: {
+    driverId: string;
+    driverName: string;
+    driverBusNo: string;
+    driverPhoto?: string;
+    startPoint: string;
+    endPoint: string;
+    takenOverTimingId?: unknown;
+    takenOverBusNo?: unknown;
+  }) {
+    const timingId =
+      typeof params.takenOverTimingId === 'string'
+        ? params.takenOverTimingId.trim()
+        : '';
+    if (!timingId) return;
+
+    const idx = store.timings.findIndex((t) => t.id === timingId);
+    if (idx === -1) return;
+
+    const target = store.timings[idx];
+    const oldBusNo = String(
+      target.busNo ||
+        (typeof params.takenOverBusNo === 'string' ? params.takenOverBusNo : '')
+    ).trim();
+    const newBusNo = String(params.driverBusNo || '').trim();
+    if (!oldBusNo || !newBusNo) return;
+    if (normalizeBusKey(oldBusNo) === normalizeBusKey(newBusNo)) return;
+    if (
+      normalizePlaceKey(target.startPoint) !== normalizePlaceKey(params.startPoint) ||
+      normalizePlaceKey(target.endPoint) !== normalizePlaceKey(params.endPoint)
+    ) {
+      return;
+    }
+
+    const updatedTiming: BusTiming = {
+      ...target,
+      busNo: newBusNo,
+    };
+    store.timings[idx] = updatedTiming;
+    const { unique, droppedIds } = deduplicateBusTimings(store.timings);
+    store.timings = unique;
+    for (const dupId of droppedIds) {
+      if (dupId !== updatedTiming.id) {
+        void deleteTimingInSupabase(dupId);
+      }
+    }
+    void syncTimingToSupabase(updatedTiming);
+
+    const driverAccount = store.drivers.find(
+      (d) => d.driverId.toUpperCase() === params.driverId.toUpperCase()
+    );
+    const notif: AdminNotification = {
+      id: `adm-notif-${crypto.randomBytes(6).toString('hex')}`,
+      type: 'bus_tour_takeover',
+      driverId: params.driverId,
+      driverName: params.driverName,
+      busNo: newBusNo,
+      driverPhoto: params.driverPhoto || driverAccount?.driverPhoto || '',
+      changes: [
+        {
+          field: 'busNo',
+          label: 'Tour Bus Updated',
+          oldValue: oldBusNo,
+          newValue: newBusNo,
+        },
+      ],
+      title: `Bus No. ${newBusNo} started tour of Bus No. ${oldBusNo}`,
+      message: `Bus No. ${newBusNo} started tour of Bus No. ${oldBusNo} (${params.startPoint} → ${params.endPoint}). Bus timings updated.`,
+      fromBusNo: oldBusNo,
+      toBusNo: newBusNo,
+      route: `${params.startPoint} → ${params.endPoint}`,
+      severity: 'red',
+      createdAt: Date.now(),
+      read: false,
+    };
+    store.adminNotifications.unshift(notif);
+    if (store.adminNotifications.length > 200) {
+      store.adminNotifications = store.adminNotifications.slice(0, 200);
+    }
+
+    saveStore(store);
+    broadcast({ type: 'timings:updated', timings: store.timings });
+    broadcastAdminNotifications();
+    broadcastStats();
   }
 
   const roadDistanceAlertCache = new Map<
@@ -2132,9 +2591,9 @@ async function bootstrap() {
     ) =>
       [
         bNo.trim().toUpperCase(),
-        sPt.trim().toLowerCase(),
-        ePt.trim().toLowerCase(),
-        ...stops.map((s) => s.trim().toLowerCase()),
+        normalizePlaceKey(sPt),
+        normalizePlaceKey(ePt),
+        ...stops.map((s) => normalizePlaceKey(s)),
       ].join('|');
 
     const incomingSig = buildSig(busNo, startPoint, endPoint, cleanStops);
@@ -2192,11 +2651,11 @@ async function bootstrap() {
     }
   }
 
-  function removeLiveBus(
+  async function removeLiveBus(
     driverId: string,
     forcedByAdmin = false,
     recordTour = true
-  ) {
+  ): Promise<boolean> {
     const idNorm = driverId.trim().toUpperCase();
     let liveKey = liveBuses.has(idNorm) ? idNorm : driverId;
     if (!liveBuses.has(liveKey)) {
@@ -2216,15 +2675,13 @@ async function bootstrap() {
         alert.notified = false;
       }
     }
-    if (existed) {
-      if (recordTour && activeBus) {
-        recordCompletedTourFromLiveBus(activeBus);
-      }
-      void stopLiveBusInSupabase(liveKey);
-      broadcast({ type: 'bus:removed', driverId: liveKey });
-      broadcastStats();
-      broadcastStoppedAlertsToAdmins(true);
+    if (existed && recordTour && activeBus) {
+      recordCompletedTourFromLiveBus(activeBus);
     }
+    broadcast({ type: 'bus:removed', driverId: liveKey || idNorm });
+    broadcastStats();
+    broadcastStoppedAlertsToAdmins(true);
+    await stopLiveBusInSupabase(liveKey || idNorm);
     if (forcedByAdmin) {
       const stopReason = 'Your live location sharing was stopped by an administrator.';
       adminStoppedLocks.set(idNorm, Date.now());
@@ -2290,22 +2747,70 @@ async function bootstrap() {
     const wsTokenParam = url.searchParams.get('token') || '';
     const decodedDriverToken =
       role === 'driver' && wsTokenParam
-        ? verifyToken<{ role?: string; driverId?: string }>(wsTokenParam)
+        ? verifyToken<{
+            role?: string;
+            driverId?: string;
+            sessionId?: string;
+            deviceId?: string;
+          }>(wsTokenParam)
         : null;
-    const authenticatedDriverId =
+    const candidateDriverId =
       decodedDriverToken &&
       decodedDriverToken.role === 'driver' &&
       decodedDriverToken.driverId &&
+      decodedDriverToken.sessionId &&
       isApprovedDriver(decodedDriverToken.driverId)
         ? decodedDriverToken.driverId.trim().toUpperCase()
         : undefined;
+    const activeDriverSess = candidateDriverId
+      ? store.activeDriverSessions[candidateDriverId]
+      : undefined;
+    const authenticatedDriverId =
+      candidateDriverId &&
+      activeDriverSess &&
+      decodedDriverToken?.sessionId === activeDriverSess.sessionId &&
+      isSessionActive(activeDriverSess)
+        ? candidateDriverId
+        : undefined;
+
     const decodedAdminToken =
       role === 'admin' && wsTokenParam
-        ? verifyToken<{ role?: string; email?: string }>(wsTokenParam)
+        ? verifyToken<{
+            role?: string;
+            email?: string;
+            sessionId?: string;
+            deviceId?: string;
+          }>(wsTokenParam)
         : null;
+    const candidateAdminEmail =
+      decodedAdminToken &&
+      decodedAdminToken.role === 'admin' &&
+      decodedAdminToken.email &&
+      decodedAdminToken.sessionId
+        ? decodedAdminToken.email.trim().toLowerCase()
+        : undefined;
+    const activeAdminSess = candidateAdminEmail
+      ? store.activeAdminSessions[candidateAdminEmail]
+      : undefined;
     const authenticatedAdmin = Boolean(
-      decodedAdminToken && decodedAdminToken.role === 'admin'
+      candidateAdminEmail &&
+        activeAdminSess &&
+        decodedAdminToken?.sessionId === activeAdminSess.sessionId &&
+        isSessionActive(activeAdminSess)
     );
+
+    const sessionTokenId = authenticatedDriverId
+      ? activeDriverSess?.sessionId
+      : authenticatedAdmin
+      ? activeAdminSess?.sessionId
+      : undefined;
+
+    if (authenticatedDriverId && activeDriverSess) {
+      activeDriverSess.lastSeenAt = Date.now();
+    }
+    if (authenticatedAdmin && activeAdminSess) {
+      activeAdminSess.lastSeenAt = Date.now();
+    }
 
     const meta: ClientMeta = {
       ws,
@@ -2314,8 +2819,27 @@ async function bootstrap() {
       driverId,
       authenticatedDriverId,
       authenticatedAdmin,
+      authenticatedAdminEmail: authenticatedAdmin ? candidateAdminEmail : undefined,
+      sessionTokenId,
+      deviceId: authenticatedDriverId
+        ? activeDriverSess?.deviceId
+        : authenticatedAdmin
+        ? activeAdminSess?.deviceId
+        : undefined,
+      tabId: authenticatedDriverId
+        ? activeDriverSess?.tabId
+        : authenticatedAdmin
+        ? activeAdminSess?.tabId
+        : undefined,
     };
     clients.add(meta);
+
+    if (
+      (role === 'driver' && wsTokenParam && !authenticatedDriverId) ||
+      (role === 'admin' && wsTokenParam && !authenticatedAdmin)
+    ) {
+      ws.send(JSON.stringify({ type: 'auth:invalid', role }));
+    }
 
     let adminStopNotice: string | undefined;
     if (role === 'driver' && authenticatedDriverId) {
@@ -2353,6 +2877,23 @@ async function bootstrap() {
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString());
+        if (meta.authenticatedDriverId) {
+          const activeSess =
+            store.activeDriverSessions[meta.authenticatedDriverId];
+          if (
+            !activeSess ||
+            activeSess.sessionId !== meta.sessionTokenId ||
+            !isSessionActive(activeSess)
+          ) {
+            meta.authenticatedDriverId = undefined;
+            meta.sessionTokenId = undefined;
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'auth:invalid', role: 'driver' }));
+            }
+            return;
+          }
+          activeSess.lastSeenAt = Date.now();
+        }
         if (msg.type === 'driver:register_socket' && msg.driverId) {
           const reqId = String(msg.driverId).trim().toUpperCase();
           if (meta.authenticatedDriverId === reqId && isApprovedDriver(reqId)) {
@@ -2391,6 +2932,15 @@ async function bootstrap() {
               }
               return;
             }
+            handleTourTakeoverIfNeeded({
+              driverId: reqId,
+              driverName: String(p.driverName || 'Driver'),
+              driverBusNo: String(p.busNo),
+              startPoint: cleanStart,
+              endPoint: cleanEnd,
+              takenOverTimingId: p.takenOverTimingId,
+              takenOverBusNo: p.takenOverBusNo,
+            });
             upsertLiveBusLocation({
               driverId: reqId,
               driverName: String(p.driverName || 'Driver'),
@@ -2464,7 +3014,7 @@ async function bootstrap() {
               busStatus: updated.busStatus,
             });
             recordLivePunctualityLog(updated);
-            void syncLiveBusToSupabase(updated);
+            void syncLiveBusToSupabase(updated, true);
             broadcast({ type: 'bus:update', bus: updated });
           }
           return;
@@ -2473,7 +3023,7 @@ async function bootstrap() {
           const reqId = String(msg.driverId).trim().toUpperCase();
           if (meta.authenticatedDriverId === reqId) {
             adminStoppedLocks.delete(reqId);
-            removeLiveBus(reqId, false);
+            void removeLiveBus(reqId, false);
           }
         }
       } catch {
@@ -2483,6 +3033,26 @@ async function bootstrap() {
 
     ws.on('close', () => {
       clients.delete(meta);
+      if (meta.authenticatedDriverId && meta.sessionTokenId) {
+        const activeSess =
+          store.activeDriverSessions[meta.authenticatedDriverId];
+        if (activeSess && activeSess.sessionId === meta.sessionTokenId) {
+          activeSess.lastSeenAt = Date.now();
+          saveStore(store);
+        }
+      }
+      if (
+        meta.authenticatedAdmin &&
+        meta.authenticatedAdminEmail &&
+        meta.sessionTokenId
+      ) {
+        const activeSess =
+          store.activeAdminSessions[meta.authenticatedAdminEmail];
+        if (activeSess && activeSess.sessionId === meta.sessionTokenId) {
+          activeSess.lastSeenAt = Date.now();
+          saveStore(store);
+        }
+      }
       broadcastStats();
     });
   });
@@ -2622,9 +3192,17 @@ async function bootstrap() {
 
   // Driver Auth
   app.post('/api/driver/login', async (req, res) => {
-    const { driverId, pin } = req.body || {};
+    const { driverId, pin, deviceId, tabId } = req.body || {};
     const idNorm = String(driverId || '').trim().toUpperCase();
     const pinNorm = String(pin || '').trim();
+    const reqDeviceId =
+      typeof deviceId === 'string' && deviceId.trim()
+        ? deviceId.trim().slice(0, 128)
+        : `anon-${crypto.randomUUID()}`;
+    const reqTabId =
+      typeof tabId === 'string' && tabId.trim()
+        ? tabId.trim().slice(0, 128)
+        : '';
     if (!idNorm || !pinNorm) {
       res.status(400).json({ error: 'Driver ID and PIN are required.' });
       return;
@@ -2650,9 +3228,47 @@ async function bootstrap() {
       return;
     }
 
+    const canonicalDriverId = found.driverId.trim().toUpperCase();
+    const sessionCheck = checkSingleDeviceSession(
+      store.activeDriverSessions,
+      canonicalDriverId,
+      reqDeviceId,
+      reqTabId
+    );
+    if (!sessionCheck.allowed) {
+      res.status(409).json({
+        error:
+          sessionCheck.reason === 'another_tab'
+            ? 'This driver account is already logged in on another active tab on this browser. Please log out there first.'
+            : 'This driver account is currently logged in on another device. Please log out from that device first.',
+      });
+      return;
+    }
+
+    const prevSession = store.activeDriverSessions[canonicalDriverId];
+    if (prevSession) {
+      invalidateSocketsForSession(prevSession.sessionId, 'driver');
+    }
+
+    const sessionId = crypto.randomUUID();
+    const now = Date.now();
+    store.activeDriverSessions[canonicalDriverId] = {
+      accountKey: canonicalDriverId,
+      sessionId,
+      deviceId: reqDeviceId,
+      tabId: reqTabId,
+      createdAt: now,
+      lastSeenAt: now,
+    };
+
     recordDriverLoginMetric(found);
 
-    const token = signToken({ role: 'driver', driverId: found.driverId });
+    const token = signToken({
+      role: 'driver',
+      driverId: found.driverId,
+      sessionId,
+      deviceId: reqDeviceId,
+    });
     const activeLiveBus = liveBuses.get(found.driverId) ?? null;
     const completedTours = store.completedTours
       .filter((t) => t.driverId.toUpperCase() === found.driverId.toUpperCase())
@@ -2664,8 +3280,8 @@ async function bootstrap() {
     if (pendingStop) {
       adminStopNotice = pendingStop.reason;
       delete store.pendingStopNotices[idUpper];
-      saveStore(store);
     }
+    saveStore(store);
 
     res.json({
       token,
@@ -2683,6 +3299,32 @@ async function bootstrap() {
       driverNotifications: getNotificationsForDriver(found.driverId),
       adminStopNotice,
     });
+  });
+
+  app.post('/api/driver/logout', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const decoded = verifyToken<{
+      role?: string;
+      driverId?: string;
+      sessionId?: string;
+    }>(token);
+    if (
+      decoded &&
+      decoded.role === 'driver' &&
+      decoded.driverId &&
+      decoded.sessionId
+    ) {
+      const key = String(decoded.driverId).trim().toUpperCase();
+      const active = store.activeDriverSessions[key];
+      if (active && active.sessionId === decoded.sessionId) {
+        delete store.activeDriverSessions[key];
+        saveStore(store);
+        invalidateSocketsForSession(decoded.sessionId, 'driver');
+        broadcastStats();
+      }
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/driver/register', (req, res) => {
@@ -2774,18 +3416,39 @@ async function bootstrap() {
   ): string | null {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-    const decoded = verifyToken<{ role?: string; driverId?: string }>(token);
-    if (!decoded || decoded.role !== 'driver' || !decoded.driverId) {
+    const decoded = verifyToken<{
+      role?: string;
+      driverId?: string;
+      sessionId?: string;
+    }>(token);
+    if (
+      !decoded ||
+      decoded.role !== 'driver' ||
+      !decoded.driverId ||
+      !decoded.sessionId
+    ) {
       res.status(401).json({ error: 'Driver authorization required.' });
       return null;
     }
     const tokenDriverId = String(decoded.driverId).trim().toUpperCase();
+    const activeSess = store.activeDriverSessions[tokenDriverId];
+    if (
+      !activeSess ||
+      activeSess.sessionId !== decoded.sessionId ||
+      !isSessionActive(activeSess)
+    ) {
+      res.status(401).json({
+        error: 'Driver session has ended or logged out. Please log in again.',
+      });
+      return null;
+    }
     if (!isApprovedDriver(tokenDriverId)) {
       res.status(403).json({
         error: 'Your driver account is not approved by an administrator.',
       });
       return null;
     }
+    activeSess.lastSeenAt = Date.now();
     return tokenDriverId;
   }
 
@@ -2927,7 +3590,7 @@ async function bootstrap() {
           updatedAt: Date.now(),
         };
         liveBuses.set(updatedDriver.driverId, updatedLive);
-        void syncLiveBusToSupabase(updatedLive);
+        void syncLiveBusToSupabase(updatedLive, true);
         broadcast({ type: 'bus:update', bus: updatedLive });
         broadcastStoppedAlertsToAdmins(true);
       }
@@ -2985,11 +3648,13 @@ async function bootstrap() {
       routeCoordinates,
       action,
       explicitStart,
+      takenOverTimingId,
+      takenOverBusNo,
     } = req.body || {};
 
     if (action === 'stop') {
       adminStoppedLocks.delete(authedDriverId);
-      removeLiveBus(authedDriverId, false);
+      await removeLiveBus(authedDriverId, false);
       res.json({ ok: true, stopped: true });
       return;
     }
@@ -3014,10 +3679,23 @@ async function bootstrap() {
       return;
     }
 
+    const resolvedDriverName = String(driverName || latestDriver.name || 'Driver');
+    const resolvedBusNo = String(busNo || latestDriver.busNo || '');
+    handleTourTakeoverIfNeeded({
+      driverId: authedDriverId,
+      driverName: resolvedDriverName,
+      driverBusNo: resolvedBusNo,
+      driverPhoto: latestDriver.driverPhoto,
+      startPoint: cleanStart,
+      endPoint: cleanEnd,
+      takenOverTimingId,
+      takenOverBusNo,
+    });
+
     const bus = upsertLiveBusLocation({
       driverId: authedDriverId,
-      driverName: String(driverName || latestDriver.name || 'Driver'),
-      busNo: String(busNo || latestDriver.busNo || ''),
+      driverName: resolvedDriverName,
+      busNo: resolvedBusNo,
       startPoint: cleanStart,
       endPoint: cleanEnd,
       routeStops: Array.isArray(routeStops) ? routeStops.map(String) : [],
@@ -3089,7 +3767,7 @@ async function bootstrap() {
       busStatus: updated.busStatus,
     });
     recordLivePunctualityLog(updated);
-    void syncLiveBusToSupabase(updated);
+    void syncLiveBusToSupabase(updated, true);
     broadcast({ type: 'bus:update', bus: updated });
     res.json({ ok: true, bus: updated });
   });
@@ -3231,24 +3909,120 @@ async function bootstrap() {
   ) {
     const authHeader = req.headers.authorization || '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-    const decoded = verifyToken<{ role?: string; email?: string }>(token);
-    if (!decoded || decoded.role !== 'admin') {
+    const decoded = verifyToken<{
+      role?: string;
+      email?: string;
+      sessionId?: string;
+    }>(token);
+    if (
+      !decoded ||
+      decoded.role !== 'admin' ||
+      !decoded.email ||
+      !decoded.sessionId
+    ) {
       res.status(401).json({ error: 'Admin authorization required.' });
       return;
     }
+    const tokenEmail = String(decoded.email).trim().toLowerCase();
+    const activeSess = store.activeAdminSessions[tokenEmail];
+    if (
+      !activeSess ||
+      activeSess.sessionId !== decoded.sessionId ||
+      !isSessionActive(activeSess)
+    ) {
+      res.status(401).json({
+        error: 'Administrator session has ended or logged out. Please log in again.',
+      });
+      return;
+    }
+    activeSess.lastSeenAt = Date.now();
     next();
   }
 
   app.post('/api/admin/login', (req, res) => {
-    const { email, password } = req.body || {};
+    const { email, password, deviceId, tabId } = req.body || {};
     const emailNorm = String(email || '').trim().toLowerCase();
     const passNorm = String(password || '');
+    const reqDeviceId =
+      typeof deviceId === 'string' && deviceId.trim()
+        ? deviceId.trim().slice(0, 128)
+        : `anon-${crypto.randomUUID()}`;
+    const reqTabId =
+      typeof tabId === 'string' && tabId.trim()
+        ? tabId.trim().slice(0, 128)
+        : '';
+
     if (emailNorm !== ADMIN_EMAIL || passNorm !== ADMIN_PASSWORD) {
       res.status(401).json({ error: 'Invalid administrator credentials.' });
       return;
     }
-    const token = signToken({ role: 'admin', email: emailNorm });
+
+    const sessionCheck = checkSingleDeviceSession(
+      store.activeAdminSessions,
+      emailNorm,
+      reqDeviceId,
+      reqTabId
+    );
+    if (!sessionCheck.allowed) {
+      res.status(409).json({
+        error:
+          sessionCheck.reason === 'another_tab'
+            ? 'This administrator account is already logged in on another active tab on this browser. Please log out there first.'
+            : 'This administrator account is currently logged in on another device. Please log out from that device first.',
+      });
+      return;
+    }
+
+    const prevSession = store.activeAdminSessions[emailNorm];
+    if (prevSession) {
+      invalidateSocketsForSession(prevSession.sessionId, 'admin');
+    }
+
+    const sessionId = crypto.randomUUID();
+    const now = Date.now();
+    store.activeAdminSessions[emailNorm] = {
+      accountKey: emailNorm,
+      sessionId,
+      deviceId: reqDeviceId,
+      tabId: reqTabId,
+      createdAt: now,
+      lastSeenAt: now,
+    };
+    saveStore(store);
+
+    const token = signToken({
+      role: 'admin',
+      email: emailNorm,
+      sessionId,
+      deviceId: reqDeviceId,
+    });
     res.json({ token, admin: { email: emailNorm } });
+  });
+
+  app.post('/api/admin/logout', (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+    const decoded = verifyToken<{
+      role?: string;
+      email?: string;
+      sessionId?: string;
+    }>(token);
+    if (
+      decoded &&
+      decoded.role === 'admin' &&
+      decoded.email &&
+      decoded.sessionId
+    ) {
+      const key = String(decoded.email).trim().toLowerCase();
+      const active = store.activeAdminSessions[key];
+      if (active && active.sessionId === decoded.sessionId) {
+        delete store.activeAdminSessions[key];
+        saveStore(store);
+        invalidateSocketsForSession(decoded.sessionId, 'admin');
+        broadcastStats();
+      }
+    }
+    res.json({ ok: true });
   });
 
   app.get('/api/admin/stats', requireAdmin, (_req, res) => {
@@ -3357,6 +4131,7 @@ async function bootstrap() {
       (n) => n.driverId.toUpperCase() !== idNorm
     );
     delete store.pendingStopNotices[idNorm];
+    delete store.activeDriverSessions[idNorm];
     adminStoppedLocks.delete(idNorm);
     saveStore(store);
     broadcastAdminNotifications();
@@ -3713,9 +4488,9 @@ async function bootstrap() {
     res.json({ ok: true, deletedDriverId: removedDriver.driverId });
   });
 
-  app.post('/api/admin/stop-bus/:driverId', requireAdmin, (req, res) => {
+  app.post('/api/admin/stop-bus/:driverId', requireAdmin, async (req, res) => {
     const driverId = String(req.params.driverId);
-    const removed = removeLiveBus(driverId, true);
+    const removed = await removeLiveBus(driverId, true);
     res.json({ ok: true, stopped: removed });
   });
 
@@ -4039,6 +4814,22 @@ export class ErrorOverlay extends HTMLElement {
         }
       }
       broadcastStoppedAlertsToAdmins();
+      // Keep active connected WebSocket sessions' lastSeenAt fresh
+      for (const c of clients) {
+        if (c.ws.readyState !== WebSocket.OPEN || !c.sessionTokenId) continue;
+        if (c.authenticatedDriverId) {
+          const sess = store.activeDriverSessions[c.authenticatedDriverId];
+          if (sess && sess.sessionId === c.sessionTokenId) {
+            sess.lastSeenAt = now;
+          }
+        }
+        if (c.authenticatedAdmin && c.authenticatedAdminEmail) {
+          const sess = store.activeAdminSessions[c.authenticatedAdminEmail];
+          if (sess && sess.sessionId === c.sessionTokenId) {
+            sess.lastSeenAt = now;
+          }
+        }
+      }
     })();
   }, 6000);
 

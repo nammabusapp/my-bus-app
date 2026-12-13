@@ -25,6 +25,7 @@ interface LiveTransitMapProps {
   focusLatLng?: { lat: number; lng: number } | null;
   previewPolyline?: [number, number][];
   previewStops?: RouteStopPoint[];
+  showRoutePolyline?: boolean;
   theme?: ThemeMode;
   className?: string;
 }
@@ -162,6 +163,7 @@ export function LiveTransitMap({
   focusLatLng,
   previewPolyline,
   previewStops,
+  showRoutePolyline = false,
   theme = 'light',
   className = '',
 }: LiveTransitMapProps) {
@@ -188,15 +190,23 @@ export function LiveTransitMap({
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
-    const initialCenter: [number, number] = userLocation
-      ? [userLocation.lat, userLocation.lng]
-      : focusLatLng
-      ? [focusLatLng.lat, focusLatLng.lng]
-      : [12.9716, 77.5946];
+    const INDIA_MAP_BOUNDS = L.latLngBounds([6.4, 68.0], [37.6, 97.5]);
+    const isCoordInIndia = (lat: number, lng: number) =>
+      lat >= 6.4 && lat <= 37.6 && lng >= 68.0 && lng <= 97.5;
+
+    const initialCenter: [number, number] =
+      userLocation && isCoordInIndia(userLocation.lat, userLocation.lng)
+        ? [userLocation.lat, userLocation.lng]
+        : focusLatLng && isCoordInIndia(focusLatLng.lat, focusLatLng.lng)
+        ? [focusLatLng.lat, focusLatLng.lng]
+        : [12.9716, 77.5946];
 
     const map = L.map(containerRef.current, {
       center: initialCenter,
       zoom: 13,
+      minZoom: 5,
+      maxBounds: INDIA_MAP_BOUNDS,
+      maxBoundsViscosity: 0.85,
       zoomControl: true,
     });
 
@@ -404,7 +414,7 @@ export function LiveTransitMap({
         ? selectedBus.routeCoordinates
         : null;
 
-    if (activeCoords) {
+    if (activeCoords && showRoutePolyline) {
       routePolylineRef.current = L.polyline(activeCoords, {
         color: '#059669',
         weight: 4,
@@ -437,7 +447,7 @@ export function LiveTransitMap({
         });
       }
     }
-  }, [previewPolyline, previewStops, liveBuses, selectedBusId]);
+  }, [previewPolyline, previewStops, liveBuses, selectedBusId, showRoutePolyline]);
 
   // Sync bus markers & connecting line to user
   useEffect(() => {

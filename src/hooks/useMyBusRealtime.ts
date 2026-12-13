@@ -36,6 +36,8 @@ export interface DriverLocationSendPayload {
   statusNote?: string;
   routeCoordinates?: [number, number][];
   explicitStart?: boolean;
+  takenOverTimingId?: string;
+  takenOverBusNo?: string;
 }
 
 interface UseMyBusRealtimeOptions {
@@ -47,6 +49,7 @@ interface UseMyBusRealtimeOptions {
   onDriversUpdated?: (removedDriverId?: string) => void;
   onToursUpdated?: () => void;
   onBusApproaching?: (payload: BusApproachingEventPayload) => void;
+  onSessionInvalidated?: (role: 'driver' | 'admin') => void;
 }
 
 export function getSessionId(): string {
@@ -110,6 +113,7 @@ export function useMyBusRealtime({
   onDriversUpdated,
   onToursUpdated,
   onBusApproaching,
+  onSessionInvalidated,
 }: UseMyBusRealtimeOptions) {
   const [timings, setTimings] = useState<BusTiming[]>([]);
   const [liveBuses, setLiveBuses] = useState<LiveBus[]>([]);
@@ -135,6 +139,7 @@ export function useMyBusRealtime({
 
   const wsRef = useRef<WebSocket | null>(null);
   const pendingLocationRef = useRef<DriverLocationSendPayload | null>(null);
+  const stoppedIgnoreUntilRef = useRef<Record<string, number>>({});
   const onForceStoppedRef = useRef(onForceStopped);
   onForceStoppedRef.current = onForceStopped;
   const onDriversUpdatedRef = useRef(onDriversUpdated);
@@ -143,6 +148,20 @@ export function useMyBusRealtime({
   onToursUpdatedRef.current = onToursUpdated;
   const onBusApproachingRef = useRef(onBusApproaching);
   onBusApproachingRef.current = onBusApproaching;
+  const onSessionInvalidatedRef = useRef(onSessionInvalidated);
+  onSessionInvalidatedRef.current = onSessionInvalidated;
+
+  const removeLocalLiveBus = useCallback((id: string) => {
+    const norm = String(id || '').trim().toUpperCase();
+    if (!norm) return;
+    stoppedIgnoreUntilRef.current[norm] = Date.now() + 8000;
+    setLiveBuses((prev) =>
+      prev.filter((b) => b.driverId.trim().toUpperCase() !== norm)
+    );
+    setStoppedAlerts((prev) =>
+      prev.filter((a) => a.driverId.trim().toUpperCase() !== norm)
+    );
+  }, []);
 
   const fetchStoppedAlertsHttp = useCallback(async () => {
     if (role === 'admin' && adminToken) {
@@ -155,6 +174,10 @@ export function useMyBusRealtime({
             headers: { Authorization: `Bearer ${adminToken}` },
           }),
         ]);
+        if (alertsRes.status === 401 || notifRes.status === 401) {
+          onSessionInvalidatedRef.current?.('admin');
+          return;
+        }
         if (alertsRes.ok) {
           const data = await alertsRes.json();
           if (Array.isArray(data.alerts)) {
@@ -175,6 +198,10 @@ export function useMyBusRealtime({
         const res = await fetch('/api/driver/notifications', {
           headers: { Authorization: `Bearer ${driverToken}` },
         });
+        if (res.status === 401) {
+          onSessionInvalidatedRef.current?.('driver');
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.notifications)) {
@@ -241,6 +268,11 @@ export function useMyBusRealtime({
           },
           body: JSON.stringify(queued),
         });
+        if (res.status === 401) {
+          pendingLocationRef.current = null;
+          onSessionInvalidatedRef.current?.('driver');
+          return;
+        }
         const data = (await res.json().catch(() => null)) as {
           forceStopped?: boolean;
           reason?: string;
@@ -337,10 +369,7 @@ export function useMyBusRealtime({
               return [...prev, msg.bus];
             });
           } else if (msg.type === 'bus:removed' && msg.driverId) {
-            const removedNorm = String(msg.driverId).trim().toUpperCase();
-            setLiveBuses((prev) =>
-              prev.filter((b) => b.driverId.trim().toUpperCase() !== removedNorm)
-            );
+            removeLocalLiveBus(String(msg.driverId));
           } else if (
             msg.type === 'admin:stopped_alerts' &&
             Array.isArray(msg.alerts)
@@ -385,6 +414,12 @@ export function useMyBusRealtime({
               msg.reason ||
                 'Your live location sharing was stopped by an administrator.'
             );
+          } else if (
+            msg.type === 'auth:invalid' &&
+            (msg.role === 'driver' || msg.role === 'admin')
+          ) {
+            pendingLocationRef.current = null;
+            onSessionInvalidatedRef.current?.(msg.role);
           }
         } catch {
           // Ignore invalid payloads
@@ -421,23 +456,32 @@ export function useMyBusRealtime({
         { event: '*', schema: 'public', table: 'live_buses' },
         (payload) => {
           const row = payload.new as Record<string, unknown> | null;
-          if (!row) return;
-          if (payload.eventType === 'DELETE' || row.is_active === false) {
+          const oldRow = payload.old as Record<string, unknown> | null;
+          if (payload.eventType === 'DELETE' || !row || row.is_active !== true) {
             const removedId = String(
-              row.driver_id ||
-                (payload.old as Record<string, unknown> | null)?.driver_id ||
-                ''
+              row?.driver_id || oldRow?.driver_id || ''
             );
             if (removedId) {
               const removedNorm = removedId.trim().toUpperCase();
               setLiveBuses((prev) =>
                 prev.filter((b) => b.driverId.trim().toUpperCase() !== removedNorm)
               );
+              setStoppedAlerts((prev) =>
+                prev.filter((a) => a.driverId.trim().toUpperCase() !== removedNorm)
+              );
             }
             return;
           }
+          const driverIdStr = String(row.driver_id || '');
+          const normId = driverIdStr.trim().toUpperCase();
+          if (
+            !normId ||
+            Date.now() < (stoppedIgnoreUntilRef.current[normId] || 0)
+          ) {
+            return;
+          }
           const bus: LiveBus = {
-            driverId: String(row.driver_id),
+            driverId: driverIdStr,
             driverName: String(row.driver_name || 'Driver'),
             busNo: String(row.bus_no || ''),
             startPoint: String(row.start_point || ''),
@@ -465,7 +509,9 @@ export function useMyBusRealtime({
               : Date.now(),
           };
           setLiveBuses((prev) => {
-            const idx = prev.findIndex((b) => b.driverId === bus.driverId);
+            const idx = prev.findIndex(
+              (b) => b.driverId.trim().toUpperCase() === normId
+            );
             if (idx === -1) return [...prev, bus];
             const copy = [...prev];
             copy[idx] = bus;
@@ -489,6 +535,10 @@ export function useMyBusRealtime({
 
   const sendDriverLocation = useCallback(
     async (payload: DriverLocationSendPayload) => {
+      const normId = String(payload.driverId || '').trim().toUpperCase();
+      if (normId) {
+        delete stoppedIgnoreUntilRef.current[normId];
+      }
       let sent = false;
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         try {
@@ -515,6 +565,11 @@ export function useMyBusRealtime({
               },
               body: JSON.stringify(payload),
             });
+            if (res.status === 401) {
+              pendingLocationRef.current = null;
+              onSessionInvalidatedRef.current?.('driver');
+              return;
+            }
             const data = (await res.json().catch(() => null)) as {
               forceStopped?: boolean;
               reason?: string;
@@ -539,37 +594,6 @@ export function useMyBusRealtime({
         }
       } else if (!sent) {
         pendingLocationRef.current = payload;
-      }
-
-      if (isSupabaseClientConfigured && supabase) {
-        const speedKmh =
-          typeof payload.speedMs === 'number' &&
-          Number.isFinite(payload.speedMs) &&
-          payload.speedMs >= 0
-            ? payload.speedMs * 3.6 < 1.5
-              ? 0
-              : Math.min(110, Math.round(payload.speedMs * 3.6))
-            : 0;
-        void supabase
-          .from('live_buses')
-          .upsert({
-            driver_id: payload.driverId,
-            driver_name: payload.driverName,
-            bus_no: payload.busNo,
-            start_point: payload.startPoint,
-            end_point: payload.endPoint,
-            route_stops: payload.routeStops,
-            lat: payload.lat,
-            lng: payload.lng,
-            heading: payload.heading,
-            speed_kmh: speedKmh,
-            bus_status: payload.busStatus || 'Normal',
-            status_note: payload.statusNote || '',
-            route_coordinates: payload.routeCoordinates || [],
-            is_active: true,
-            updated_at: new Date().toISOString(),
-          })
-          .then(() => {}, () => {});
       }
     },
     [driverToken]
@@ -600,17 +624,6 @@ export function useMyBusRealtime({
           // Will resync on next update
         }
       }
-      if (isSupabaseClientConfigured && supabase) {
-        void supabase
-          .from('live_buses')
-          .update({
-            bus_status: payload.busStatus,
-            status_note: payload.statusNote || '',
-            updated_at: new Date().toISOString(),
-          })
-          .eq('driver_id', payload.driverId)
-          .then(() => {}, () => {});
-      }
     },
     [driverToken]
   );
@@ -618,8 +631,15 @@ export function useMyBusRealtime({
   const sendDriverStop = useCallback(
     async (id: string) => {
       pendingLocationRef.current = null;
+      removeLocalLiveBus(id);
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'driver:stop', driverId: id }));
+        try {
+          wsRef.current.send(
+            JSON.stringify({ type: 'driver:stop', driverId: id })
+          );
+        } catch {
+          // Fallback to HTTP stop below
+        }
       }
       if (driverToken) {
         try {
@@ -635,15 +655,8 @@ export function useMyBusRealtime({
           // Handled gracefully
         }
       }
-      if (isSupabaseClientConfigured && supabase) {
-        void supabase
-          .from('live_buses')
-          .update({ is_active: false, updated_at: new Date().toISOString() })
-          .eq('driver_id', id)
-          .then(() => {}, () => {});
-      }
     },
-    [driverToken]
+    [driverToken, removeLocalLiveBus]
   );
 
   return {
@@ -658,6 +671,7 @@ export function useMyBusRealtime({
     sendDriverLocation,
     sendDriverStatus,
     sendDriverStop,
+    removeLocalLiveBus,
     refresh: fetchInitialHttp,
   };
 }
