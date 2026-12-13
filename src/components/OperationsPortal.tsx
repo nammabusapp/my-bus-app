@@ -328,7 +328,7 @@ export function OperationsPortal({
   const [isSharing, setIsSharing] = useState(false);
   const [gpsWatching, setGpsWatching] = useState(false);
   const [sharingBanner, setSharingBanner] = useState<string | null>(null);
-  const [adminStopNotice, setAdminStopNotice] = useState<string | null>(null);
+  const [driverNotificationsOpen, setDriverNotificationsOpen] = useState(false);
 
   // --- ADMIN STATE ---
   const [adminToken, setAdminToken] = useState<string | null>(() =>
@@ -444,6 +444,8 @@ export function OperationsPortal({
     setGpsWatching(false);
   }, []);
 
+  const refreshRealtimeRef = useRef<(() => Promise<void>) | null>(null);
+
   const handleForceStopped = useCallback(
     (reason: string) => {
       explicitStartPendingRef.current = false;
@@ -451,7 +453,7 @@ export function OperationsPortal({
       stopGpsWatch();
       setIsSharing(false);
       setSharingBanner(reason);
-      setAdminStopNotice(reason);
+      void refreshRealtimeRef.current?.();
       if (
         typeof window !== 'undefined' &&
         'Notification' in window &&
@@ -589,6 +591,7 @@ export function OperationsPortal({
     liveBuses,
     stoppedAlerts,
     adminNotifications,
+    driverNotifications,
     sendDriverLocation,
     sendDriverStatus,
     sendDriverStop,
@@ -625,6 +628,7 @@ export function OperationsPortal({
       }
     },
   });
+  refreshRealtimeRef.current = refresh;
 
   useEffect(() => {
     if (!adminToken || stoppedAlerts.length === 0) return;
@@ -1267,12 +1271,6 @@ export function OperationsPortal({
       if (Array.isArray(data.completedTours)) {
         setCompletedTours(data.completedTours);
       }
-      if (typeof data.adminStopNotice === 'string' && data.adminStopNotice.trim()) {
-        setAdminStopNotice(data.adminStopNotice);
-        setSharingBanner(data.adminStopNotice);
-      } else {
-        setAdminStopNotice(null);
-      }
       setDriverToken(data.token);
       setDriver(loggedDriver);
 
@@ -1562,7 +1560,6 @@ export function OperationsPortal({
 
     justStoppedUntilRef.current = 0;
     explicitStartPendingRef.current = true;
-    setAdminStopNotice(null);
     setSharingBanner(null);
     setTourLoadedBanner(null);
     setIsSharing(true);
@@ -1637,6 +1634,7 @@ export function OperationsPortal({
     setDriverStep('login');
     setProfileModalOpen(false);
     setProfileEditing(false);
+    setDriverNotificationsOpen(false);
     setPhotoPickerTarget(null);
     setCameraStreamTarget(null);
     setCompletedTours([]);
@@ -1650,9 +1648,60 @@ export function OperationsPortal({
     setScheduleFeedback(null);
     setStatusFeedback(null);
     setSharingBanner(null);
-    setAdminStopNotice(null);
     setBusStatus('Normal');
     setStatusNote('');
+  };
+
+  const handleMarkDriverNotificationRead = async (id?: string) => {
+    if (!driverToken) return;
+    try {
+      const res = await fetch('/api/driver/notifications/read', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${driverToken}`,
+        },
+        body: JSON.stringify(id ? { id } : {}),
+      });
+      if (res.ok) {
+        await refresh();
+      }
+    } catch {
+      // Handled gracefully
+    }
+  };
+
+  const handleDeleteDriverNotification = async (id: string) => {
+    if (!driverToken) return;
+    try {
+      const res = await fetch(
+        `/api/driver/notifications/${encodeURIComponent(id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${driverToken}` },
+        }
+      );
+      if (res.ok) {
+        await refresh();
+      }
+    } catch {
+      // Handled gracefully
+    }
+  };
+
+  const handleClearAllDriverNotifications = async () => {
+    if (!driverToken) return;
+    try {
+      const res = await fetch('/api/driver/notifications', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${driverToken}` },
+      });
+      if (res.ok) {
+        await refresh();
+      }
+    } catch {
+      // Handled gracefully
+    }
   };
 
   // --- ADMIN HANDLERS ---
@@ -2196,27 +2245,6 @@ export function OperationsPortal({
         </div>
       </header>
 
-      <datalist id="mybus-ops-kannada-stops">
-        {Array.from(
-          new Set([
-            ...timings.flatMap((item) => [
-              item.startPoint,
-              ...item.stops,
-              item.endPoint,
-            ]),
-            ...liveBuses.flatMap((b) => [
-              b.startPoint,
-              ...b.routeStops,
-              b.endPoint,
-            ]),
-          ].filter(Boolean))
-        )
-          .sort((a, b) => a.localeCompare(b))
-          .map((s) => (
-            <option key={s} value={s} />
-          ))}
-      </datalist>
-
       {/* ==================== DRIVER CONSOLE ==================== */}
       {mode === 'driver' && (
         <main className="flex-1 flex flex-col">
@@ -2505,8 +2533,22 @@ export function OperationsPortal({
           ) : driverStep === 'permission' ? (
             <div className="flex-1 flex items-center justify-center px-4 py-10">
               <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 sm:p-8 text-center">
-                <div className="flex items-center justify-between mb-6 text-xs text-slate-500 dark:text-slate-400">
+                <div className="flex items-center justify-between gap-2 mb-6 text-xs text-slate-500 dark:text-slate-400">
                   <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setDriverNotificationsOpen(true)}
+                      aria-label={t.notificationsBtn}
+                      title={t.notificationsBtn}
+                      className="relative min-h-[40px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-1.5 text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      <Bell className="w-4 h-4" />
+                      {driverNotifications.filter((n) => !n.read).length > 0 && (
+                        <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-red-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
+                          {driverNotifications.filter((n) => !n.read).length}
+                        </span>
+                      )}
+                    </button>
                     <button
                       type="button"
                       onClick={handleDriverLogout}
@@ -2552,30 +2594,6 @@ export function OperationsPortal({
                   </strong>
                   )
                 </p>
-
-                {adminStopNotice && (
-                  <div className="mb-5 p-4 rounded-xl bg-red-600 text-white text-left flex items-start justify-between gap-3">
-                    <div className="flex items-start gap-2.5">
-                      <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
-                      <div>
-                        <p className="text-xs font-bold uppercase tracking-wide">
-                          {t.stoppedByAdminTitle}
-                        </p>
-                        <p className="text-sm font-medium mt-0.5">
-                          {adminStopNotice}
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setAdminStopNotice(null)}
-                      aria-label={t.close}
-                      className="min-w-[30px] min-h-[30px] rounded-md bg-red-700 hover:bg-red-800 flex items-center justify-center shrink-0 cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-                )}
 
                 {permissionError && (
                   <div className="mb-5 p-3.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 text-left">
@@ -2660,6 +2678,24 @@ export function OperationsPortal({
 
                   <button
                     type="button"
+                    onClick={() => setDriverNotificationsOpen(true)}
+                    aria-label={t.notificationsBtn}
+                    title={t.notificationsBtn}
+                    className="relative min-h-[44px] px-3 py-2 text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  >
+                    <Bell className="w-4 h-4 text-slate-700 dark:text-slate-200" />
+                    <span className="hidden sm:inline">
+                      {t.notificationsBtn}
+                    </span>
+                    {driverNotifications.filter((n) => !n.read).length > 0 && (
+                      <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-red-600 text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
+                        {driverNotifications.filter((n) => !n.read).length}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={handleDriverLogout}
                     className="min-h-[44px] px-3.5 py-2 text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
@@ -2687,30 +2723,6 @@ export function OperationsPortal({
                   </button>
                 </div>
               </div>
-
-              {adminStopNotice && (
-                <div className="mb-4 p-4 rounded-xl bg-red-600 text-white flex items-start justify-between gap-3 shadow-md">
-                  <div className="flex items-start gap-3">
-                    <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
-                    <div>
-                      <p className="text-xs font-bold uppercase tracking-wide">
-                        {t.stoppedByAdminTitle}
-                      </p>
-                      <p className="text-sm font-medium mt-0.5">
-                        {adminStopNotice}
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setAdminStopNotice(null)}
-                    aria-label={t.close}
-                    className="min-w-[32px] min-h-[32px] rounded-md bg-red-700 hover:bg-red-800 flex items-center justify-center shrink-0 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-              )}
 
               {isSharing && (
                 <div className="mb-4 p-4 rounded-xl border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2880,6 +2892,8 @@ export function OperationsPortal({
                         <input
                           type="text"
                           autoComplete="off"
+                          autoCorrect="off"
+                          spellCheck={false}
                           value={startPoint}
                           onChange={(e) =>
                             setStartPoint(applyKannadaInput(e.target.value))
@@ -2895,6 +2909,8 @@ export function OperationsPortal({
                         <input
                           type="text"
                           autoComplete="off"
+                          autoCorrect="off"
+                          spellCheck={false}
                           value={endPoint}
                           onChange={(e) =>
                             setEndPoint(applyKannadaInput(e.target.value))
@@ -2945,6 +2961,8 @@ export function OperationsPortal({
                                   }}
                                   type="text"
                                   autoComplete="off"
+                                  autoCorrect="off"
+                                  spellCheck={false}
                                   value={stop}
                                   onChange={(e) => {
                                     const val = applyKannadaInput(
@@ -3618,6 +3636,9 @@ export function OperationsPortal({
                       >
                         <input
                           type="text"
+                          autoComplete="off"
+                          autoCorrect="off"
+                          spellCheck={false}
                           value={timingSearchInput}
                           onChange={(e) => setTimingSearchInput(e.target.value)}
                           placeholder={t.searchBusTimingPlaceholder}
@@ -3837,6 +3858,9 @@ export function OperationsPortal({
                     >
                       <input
                         type="text"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={liveBusSearchInput}
                         onChange={(e) => setLiveBusSearchInput(e.target.value)}
                         placeholder={t.searchBusPlaceholder}
@@ -4318,6 +4342,9 @@ export function OperationsPortal({
                       >
                         <input
                           type="text"
+                          autoComplete="off"
+                          autoCorrect="off"
+                          spellCheck={false}
                           value={driverSearchInput}
                           onChange={(e) => setDriverSearchInput(e.target.value)}
                           placeholder={t.searchDriverPlaceholder}
@@ -4793,7 +4820,9 @@ export function OperationsPortal({
                       <input
                         type="text"
                         required
-                        list="mybus-ops-kannada-stops"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={formState.startPoint}
                         onChange={(e) =>
                           setFormState({
@@ -4812,7 +4841,9 @@ export function OperationsPortal({
                       <input
                         type="text"
                         required
-                        list="mybus-ops-kannada-stops"
+                        autoComplete="off"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={formState.endPoint}
                         onChange={(e) =>
                           setFormState({
@@ -4869,6 +4900,9 @@ export function OperationsPortal({
                     </label>
                     <input
                       type="text"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={formState.stopsText}
                       onChange={(e) =>
                         setFormState({
@@ -5475,6 +5509,135 @@ export function OperationsPortal({
                           </div>
                         </div>
                       ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {/* Driver Notifications Modal (Admin Stopped Live Location Alerts) */}
+      {driver && driverNotificationsOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-lg w-full p-5 sm:p-6 shadow-2xl max-h-[85vh] flex flex-col">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-red-50 dark:bg-red-950/60 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
+                  <Bell className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+                    {t.driverNotificationsTitle}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {driverNotifications.length}{' '}
+                    {lang === 'kn' ? 'ಸೂಚನೆಗಳು' : 'total notifications'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {driverNotifications.some((n) => !n.read) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleMarkDriverNotificationRead()}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold cursor-pointer"
+                  >
+                    {t.markAllReadBtn}
+                  </button>
+                )}
+                {driverNotifications.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearAllDriverNotifications()}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900/70 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 text-xs font-semibold cursor-pointer"
+                  >
+                    {t.clearAllBtn}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDriverNotificationsOpen(false)}
+                  aria-label={t.close}
+                  className="min-w-[38px] min-h-[38px] rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {driverNotifications.length === 0 ? (
+              <div className="py-12 text-center">
+                <Bell className="w-9 h-9 text-slate-300 dark:text-slate-700 mx-auto mb-3" />
+                <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {t.noDriverNotificationsText}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3 overflow-y-auto pr-1 flex-1">
+                {driverNotifications.map((notif) => (
+                  <div
+                    key={notif.id}
+                    className={`rounded-xl border p-4 transition-colors ${
+                      notif.read
+                        ? 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50'
+                        : 'border-red-300 dark:border-red-800 bg-red-50/60 dark:bg-red-950/30'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-lg bg-red-100 dark:bg-red-900/50 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0 mt-0.5">
+                          <AlertTriangle className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-bold text-slate-900 dark:text-white">
+                              {notif.title}
+                            </span>
+                            {!notif.read && (
+                              <span className="w-2 h-2 rounded-full bg-red-600 inline-block" />
+                            )}
+                          </div>
+                          <p className="text-xs text-slate-700 dark:text-slate-300 mt-1">
+                            {notif.message}
+                          </p>
+                          {(notif.busNo || notif.route) && (
+                            <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 mt-1">
+                              {notif.busNo ? `Bus ${notif.busNo}` : ''}
+                              {notif.busNo && notif.route ? ' · ' : ''}
+                              {notif.route || ''}
+                            </p>
+                          )}
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                            {new Date(notif.createdAt).toLocaleString()}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        {!notif.read && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleMarkDriverNotificationRead(notif.id)
+                            }
+                            className="min-h-[32px] px-2.5 py-1 rounded-md text-xs font-semibold text-blue-700 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/40 cursor-pointer"
+                          >
+                            Read
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleDeleteDriverNotification(notif.id)
+                          }
+                          aria-label="Delete notification"
+                          className="min-w-[32px] min-h-[32px] rounded-md text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ))}

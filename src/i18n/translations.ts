@@ -195,6 +195,16 @@ export interface Translations {
   markAllReadBtn: string;
   clearAllBtn: string;
   updatedFieldsLabel: string;
+  driverNotificationsTitle: string;
+  noDriverNotificationsText: string;
+  manualLocationBtn: string;
+  manualLocationModalTitle: string;
+  manualLocationModalDesc: string;
+  manualLocationPlaceholder: string;
+  setLocationBtn: string;
+  quickStopsLabel: string;
+  manualLocationNotFound: string;
+  tapMapToSetLocationHint: string;
   incidentLabels: Record<BusIncidentStatus, string>;
 }
 
@@ -414,6 +424,18 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     markAllReadBtn: 'Mark All Read',
     clearAllBtn: 'Clear All',
     updatedFieldsLabel: 'Updated Details',
+    driverNotificationsTitle: 'Driver Notifications',
+    noDriverNotificationsText: 'No notifications from Admin yet.',
+    manualLocationBtn: 'Manual Location',
+    manualLocationModalTitle: 'Set Your Location Manually',
+    manualLocationModalDesc:
+      'Enter your boarding stop, area, or landmark (or tap a bus stop below) to calculate live road distance and ETA.',
+    manualLocationPlaceholder: 'e.g., B C Road, State Bank, Kankanadi...',
+    setLocationBtn: 'Set Location',
+    quickStopsLabel: 'Quick Select Route Stops',
+    manualLocationNotFound:
+      'Could not find that place on the map. Try adding city/district name or click directly on the map.',
+    tapMapToSetLocationHint: 'Tap anywhere on the map to set your location',
     incidentLabels: {
       Normal: 'Normal',
       Delayed: 'Delayed',
@@ -640,6 +662,18 @@ export const TRANSLATIONS: Record<AppLang, Translations> = {
     markAllReadBtn: 'ಎಲ್ಲಾ ಓದಿದಂತೆ ಗುರುತಿಸಿ',
     clearAllBtn: 'ಎಲ್ಲಾ ತೆರವುಗೊಳಿಸಿ',
     updatedFieldsLabel: 'ಬದಲಾಯಿಸಿದ ವಿವರಗಳು',
+    driverNotificationsTitle: 'ಚಾಲಕರ ಸೂಚನೆಗಳು',
+    noDriverNotificationsText: 'ಅಡ್ಮಿನ್‌ನಿಂದ ಯಾವುದೇ ಸೂಚನೆಗಳು ಬಂದಿಲ್ಲ.',
+    manualLocationBtn: 'ಕೈಯಾರೆ ಸ್ಥಳ',
+    manualLocationModalTitle: 'ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಕೈಯಾರೆ ನಮೂದಿಸಿ',
+    manualLocationModalDesc:
+      'ದೂರ ಮತ್ತು ETA ಲೆಕ್ಕಾಚಾರಕ್ಕಾಗಿ ನಿಮ್ಮ ನಿಲ್ದಾಣ ಅಥವಾ ಪ್ರದೇಶದ ಹೆಸರನ್ನು ನಮೂದಿಸಿ (ಅಥವಾ ಕೆಳಗಿನ ನಿಲ್ದಾಣವನ್ನು ಒತ್ತಿರಿ).',
+    manualLocationPlaceholder: 'ಉದಾ: ಬಿ ಸಿ ರೋಡ್, ಸ್ಟೇಟ್ ಬ್ಯಾಂಕ್, ಕಂಕನಾಡಿ...',
+    setLocationBtn: 'ಸ್ಥಳ ಹೊಂದಿಸಿ',
+    quickStopsLabel: 'ಮಾರ್ಗದ ನಿಲ್ದಾಣಗಳು',
+    manualLocationNotFound:
+      'ನಕ್ಷೆಯಲ್ಲಿ ಆ ಸ್ಥಳ ಪತ್ತೆಯಾಗಲಿಲ್ಲ. ನಗರದ ಹೆಸರನ್ನು ಸೇರಿಸಿ ಅಥವಾ ನೇರವಾಗಿ ನಕ್ಷೆಯ ಮೇಲೆ ಒತ್ತಿರಿ.',
+    tapMapToSetLocationHint: 'ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಹೊಂದಿಸಲು ನಕ್ಷೆಯ ಮೇಲೆ ಎಲ್ಲಿಯಾದರೂ ಒತ್ತಿರಿ',
     incidentLabels: {
       Normal: 'ಸಾಮಾನ್ಯ',
       Delayed: 'ವಿಳಂಬ',

@@ -683,11 +683,15 @@ export function LiveTransitMap({
 
   return (
     <div
-      ref={containerRef}
       style={{ width: '100%', height: '100%', minHeight: '380px' }}
       className={`relative bg-slate-100 dark:bg-slate-900 ${className}`}
-      aria-label="Interactive OpenStreetMap live bus map"
-    />
+    >
+      <div
+        ref={containerRef}
+        style={{ width: '100%', height: '100%' }}
+        aria-label="Interactive OpenStreetMap live bus map"
+      />
+    </div>
   );
 }
 

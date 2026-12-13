@@ -5,6 +5,7 @@ import {
   BusApproachingAlert,
   BusIncidentStatus,
   BusTiming,
+  DriverNotification,
   FleetStats,
   LiveBus,
   StoppedBusAlert,
@@ -61,6 +62,45 @@ export function getSessionId(): string {
   return id;
 }
 
+function normalizeTimingToken(val: string | undefined | null): string {
+  return String(val ?? '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+function getTimingSignature(t: BusTiming): string {
+  const busKey = normalizeTimingToken(t.busNo).toUpperCase();
+  const startKey = normalizeTimingToken(t.startPoint);
+  const endKey = normalizeTimingToken(t.endPoint);
+  const stopsKey = (Array.isArray(t.stops) ? t.stops : [])
+    .map((s) => normalizeTimingToken(s))
+    .filter(Boolean)
+    .join('|');
+  const depKey = String(t.departureTime || '--:--').trim() || '--:--';
+  const arrKey = String(t.arrivalTime || '--:--').trim() || '--:--';
+  return `${busKey}::${startKey}::${endKey}::${stopsKey}::${depKey}::${arrKey}`;
+}
+
+function deduplicateBusTimings(list: BusTiming[]): BusTiming[] {
+  const seen = new Map<string, number>();
+  const result: BusTiming[] = [];
+  for (const item of list) {
+    const sig = getTimingSignature(item);
+    const existingIdx = seen.get(sig);
+    if (existingIdx === undefined) {
+      seen.set(sig, result.length);
+      result.push(item);
+    } else if (
+      result[existingIdx].id.startsWith('bt-drv-') &&
+      !item.id.startsWith('bt-drv-')
+    ) {
+      result[existingIdx] = item;
+    }
+  }
+  return result;
+}
+
 export function useMyBusRealtime({
   role,
   driverId,
@@ -76,6 +116,9 @@ export function useMyBusRealtime({
   const [stoppedAlerts, setStoppedAlerts] = useState<StoppedBusAlert[]>([]);
   const [adminNotifications, setAdminNotifications] = useState<
     AdminNotification[]
+  >([]);
+  const [driverNotifications, setDriverNotifications] = useState<
+    DriverNotification[]
   >([]);
   const [stats, setStats] = useState<FleetStats>({
     activeUsers: 0,
@@ -102,32 +145,49 @@ export function useMyBusRealtime({
   onBusApproachingRef.current = onBusApproaching;
 
   const fetchStoppedAlertsHttp = useCallback(async () => {
-    if (role !== 'admin' || !adminToken) return;
-    try {
-      const [alertsRes, notifRes] = await Promise.all([
-        fetch('/api/admin/stopped-alerts', {
-          headers: { Authorization: `Bearer ${adminToken}` },
-        }),
-        fetch('/api/admin/notifications', {
-          headers: { Authorization: `Bearer ${adminToken}` },
-        }),
-      ]);
-      if (alertsRes.ok) {
-        const data = await alertsRes.json();
-        if (Array.isArray(data.alerts)) {
-          setStoppedAlerts(data.alerts);
+    if (role === 'admin' && adminToken) {
+      try {
+        const [alertsRes, notifRes] = await Promise.all([
+          fetch('/api/admin/stopped-alerts', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          }),
+          fetch('/api/admin/notifications', {
+            headers: { Authorization: `Bearer ${adminToken}` },
+          }),
+        ]);
+        if (alertsRes.ok) {
+          const data = await alertsRes.json();
+          if (Array.isArray(data.alerts)) {
+            setStoppedAlerts(data.alerts);
+          }
         }
-      }
-      if (notifRes.ok) {
-        const notifData = await notifRes.json();
-        if (Array.isArray(notifData.notifications)) {
-          setAdminNotifications(notifData.notifications);
+        if (notifRes.ok) {
+          const notifData = await notifRes.json();
+          if (Array.isArray(notifData.notifications)) {
+            setAdminNotifications(notifData.notifications);
+          }
         }
+      } catch {
+        // Handled gracefully
       }
-    } catch {
-      // Handled gracefully
+    } else if (role === 'driver' && driverToken) {
+      try {
+        const res = await fetch('/api/driver/notifications', {
+          headers: { Authorization: `Bearer ${driverToken}` },
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data.notifications)) {
+            setDriverNotifications(data.notifications);
+          }
+        }
+      } catch {
+        // Handled gracefully
+      }
+    } else if (role === 'driver' && !driverToken) {
+      setDriverNotifications([]);
     }
-  }, [role, adminToken]);
+  }, [role, adminToken, driverToken]);
 
   const fetchInitialHttp = useCallback(async () => {
     try {
@@ -137,7 +197,9 @@ export function useMyBusRealtime({
       ]);
       if (tRes.ok) {
         const tJson = await tRes.json();
-        if (Array.isArray(tJson.timings)) setTimings(tJson.timings);
+        if (Array.isArray(tJson.timings)) {
+          setTimings(deduplicateBusTimings(tJson.timings));
+        }
       }
       if (bRes.ok) {
         const bJson = await bRes.json();
@@ -237,7 +299,9 @@ export function useMyBusRealtime({
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'init') {
-            if (Array.isArray(msg.timings)) setTimings(msg.timings);
+            if (Array.isArray(msg.timings)) {
+              setTimings(deduplicateBusTimings(msg.timings));
+            }
             if (Array.isArray(msg.liveBuses)) setLiveBuses(msg.liveBuses);
             if (msg.stats) setStats(msg.stats);
             if (Array.isArray(msg.stoppedAlerts)) {
@@ -245,6 +309,9 @@ export function useMyBusRealtime({
             }
             if (Array.isArray(msg.adminNotifications)) {
               setAdminNotifications(msg.adminNotifications);
+            }
+            if (Array.isArray(msg.driverNotifications)) {
+              setDriverNotifications(msg.driverNotifications);
             }
             if (
               typeof msg.adminStopNotice === 'string' &&
@@ -258,7 +325,7 @@ export function useMyBusRealtime({
             msg.type === 'timings:updated' &&
             Array.isArray(msg.timings)
           ) {
-            setTimings(msg.timings);
+            setTimings(deduplicateBusTimings(msg.timings));
           } else if (msg.type === 'bus:update' && msg.bus) {
             setLiveBuses((prev) => {
               const exists = prev.some((b) => b.driverId === msg.bus.driverId);
@@ -284,6 +351,11 @@ export function useMyBusRealtime({
             Array.isArray(msg.notifications)
           ) {
             setAdminNotifications(msg.notifications);
+          } else if (
+            msg.type === 'driver:notifications' &&
+            Array.isArray(msg.notifications)
+          ) {
+            setDriverNotifications(msg.notifications);
           } else if (msg.type === 'stats:update' && msg.stats) {
             setStats(msg.stats);
           } else if (msg.type === 'drivers:updated') {
@@ -361,17 +433,6 @@ export function useMyBusRealtime({
               setLiveBuses((prev) =>
                 prev.filter((b) => b.driverId.trim().toUpperCase() !== removedNorm)
               );
-              if (
-                role === 'driver' &&
-                driverId &&
-                removedNorm === driverId.trim().toUpperCase() &&
-                row.is_active === false
-              ) {
-                pendingLocationRef.current = null;
-                onForceStoppedRef.current?.(
-                  'Live location sharing ended via Supabase.'
-                );
-              }
             }
             return;
           }
@@ -590,6 +651,7 @@ export function useMyBusRealtime({
     liveBuses,
     stoppedAlerts,
     adminNotifications,
+    driverNotifications,
     stats,
     loading,
     connected,

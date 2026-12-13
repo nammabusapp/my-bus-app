@@ -39,6 +39,11 @@
   border: none;
 }
 
+.mybus-map-pick .leaflet-grab,
+.mybus-map-pick .leaflet-interactive {
+  cursor: crosshair !important;
+}
+
 /* Dark theme styling for OpenStreetMap tiles & controls */
 .dark .leaflet-tile-pane {
   filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(88%);

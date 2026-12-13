@@ -214,6 +214,18 @@ export interface AdminNotification {
   read: boolean;
 }
 
+export interface DriverNotification {
+  id: string;
+  type: 'admin_stopped_sharing';
+  driverId: string;
+  busNo: string;
+  title: string;
+  message: string;
+  route?: string;
+  createdAt: number;
+  read: boolean;
+}
+
 export interface CompletedTour {
   id: string;
   driverId: string;
@@ -269,6 +281,8 @@ export interface BusApproachingAlert {
   driverId: string;
   busNo: string;
   stopLabel: string;
+  stopLat?: number;
+  stopLng?: number;
   distanceKm: number;
   etaMinutes: number;
   triggeredAt: number;

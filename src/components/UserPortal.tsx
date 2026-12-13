@@ -226,6 +226,9 @@ export function UserPortal({
     NotificationPermission | 'unsupported'
   >(getNotificationPermission);
 
+  // Manual Location Map Pick Mode (activated only from tracked bus details)
+  const [manualPickMode, setManualPickMode] = useState(false);
+
   const liveBusesRef = useRef(liveBuses);
   liveBusesRef.current = liveBuses;
 
@@ -318,26 +321,6 @@ export function UserPortal({
       { enableHighAccuracy: true, timeout: 10000 }
     );
   }, []);
-
-  // Collect unique stop names strictly from real schedules and active live buses
-  const allKnownStops = useMemo(() => {
-    const set = new Set<string>();
-    for (const item of timings) {
-      if (item.startPoint) set.add(item.startPoint);
-      for (const s of item.stops) {
-        if (s) set.add(s);
-      }
-      if (item.endPoint) set.add(item.endPoint);
-    }
-    for (const bus of liveBuses) {
-      if (bus.startPoint) set.add(bus.startPoint);
-      for (const s of bus.routeStops) {
-        if (s) set.add(s);
-      }
-      if (bus.endPoint) set.add(bus.endPoint);
-    }
-    return Array.from(set).sort((a, b) => a.localeCompare(b));
-  }, [timings, liveBuses]);
 
   // Strict Passing-Through Filtering when Destination is searched:
   // If user searches a destination AND user location is provided, ONLY show buses passing through userLocationQuery on the way to destinationQuery!
@@ -501,11 +484,25 @@ export function UserPortal({
 
   const handleMapClickToSetUserPin = useCallback(
     async (lat: number, lng: number) => {
-      const label = await reverseGeocode(lat, lng);
-      setUserLocation({ lat, lng, label, source: 'manual' });
+      if (!manualPickMode) return;
+      setManualPickMode(false);
       setLocationError(null);
+      if (!userLocation) {
+        setSelectedStopChoice('__pin__');
+      }
+      const fallbackLabel = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+      setUserLocation({ lat, lng, label: fallbackLabel, source: 'manual' });
+      const label = await reverseGeocode(lat, lng);
+      setUserLocation((prev) =>
+        prev &&
+        prev.source === 'manual' &&
+        Math.abs(prev.lat - lat) < 1e-6 &&
+        Math.abs(prev.lng - lng) < 1e-6
+          ? { lat, lng, label, source: 'manual' }
+          : prev
+      );
     },
-    []
+    [manualPickMode, userLocation]
   );
 
   const trackedBusStopChoices = useMemo(() => {
@@ -528,6 +525,7 @@ export function UserPortal({
 
   useEffect(() => {
     setAlertError(null);
+    setManualPickMode(false);
     if (!trackedBus) return;
     if (userLocation) {
       setSelectedStopChoice('__pin__');
@@ -824,7 +822,9 @@ export function UserPortal({
                   <MapPin className="w-4 h-4 text-blue-700 dark:text-blue-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
-                    list="mybus-stop-options"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={userLocationQuery}
                     onChange={(e) =>
                       setUserLocationQuery(applyKannadaInput(e.target.value))
@@ -853,7 +853,9 @@ export function UserPortal({
                   <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <input
                     type="text"
-                    list="mybus-stop-options"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={destinationQuery}
                     onChange={(e) =>
                       setDestinationQuery(applyKannadaInput(e.target.value))
@@ -886,12 +888,6 @@ export function UserPortal({
                 </button>
               </div>
             </div>
-
-            <datalist id="mybus-stop-options">
-              {allKnownStops.map((stop) => (
-                <option key={stop} value={stop} />
-              ))}
-            </datalist>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -1186,7 +1182,10 @@ export function UserPortal({
             <div className="flex items-center gap-2 sm:gap-3 min-w-0">
               <button
                 type="button"
-                onClick={() => setView('home')}
+                onClick={() => {
+                  setManualPickMode(false);
+                  setView('home');
+                }}
                 aria-label={t.back}
                 className="min-w-[40px] sm:min-w-[44px] min-h-[40px] sm:min-h-[44px] px-2.5 sm:px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center gap-1.5 text-sm font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer shrink-0"
               >
@@ -1204,7 +1203,10 @@ export function UserPortal({
               <ThemeToggle theme={theme} onToggle={onToggleTheme} />
               <button
                 type="button"
-                onClick={detectUserLocation}
+                onClick={() => {
+                  setManualPickMode(false);
+                  detectUserLocation();
+                }}
                 disabled={locating}
                 className="min-h-[40px] sm:min-h-[44px] px-2.5 sm:px-3.5 py-2 text-xs sm:text-sm font-medium border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-lg flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
               >
@@ -1216,43 +1218,66 @@ export function UserPortal({
         </header>
 
         <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-4 sm:py-6">
-          {approachingAlert && (
-            <div
-              role="alert"
-              className="mb-4 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 px-4 py-3 flex items-center justify-between gap-3 shadow-xs"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                  <BellRing className="w-4 h-4" />
+          {approachingAlert && (() => {
+            const alertMatchesMapTarget =
+              Boolean(
+                trackedBus &&
+                  trackedBus.driverId === approachingAlert.driverId &&
+                  roadRoute &&
+                  userLocation &&
+                  ((typeof approachingAlert.stopLat === 'number' &&
+                    typeof approachingAlert.stopLng === 'number' &&
+                    haversineDistanceKm(
+                      userLocation.lat,
+                      userLocation.lng,
+                      approachingAlert.stopLat,
+                      approachingAlert.stopLng
+                    ) <= 0.25) ||
+                    (activeAlertRule?.driverId === approachingAlert.driverId &&
+                      selectedStopChoice === '__pin__'))
+              );
+            const displayDistanceKm = alertMatchesMapTarget && roadRoute
+              ? roadRoute.distanceKm
+              : approachingAlert.distanceKm;
+            const displayEtaMinutes = alertMatchesMapTarget && roadRoute
+              ? roadRoute.durationMinutes
+              : approachingAlert.etaMinutes;
+
+            return (
+              <div
+                role="alert"
+                className="mb-4 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/60 px-4 py-3 flex items-center justify-between gap-3 shadow-xs"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <BellRing className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-emerald-950 dark:text-emerald-100">
+                      Bus {approachingAlert.busNo} — {t.approachingAlertPrefix}{' '}
+                      {approachingAlert.stopLabel}
+                    </p>
+                    <p className="text-xs text-emerald-800 dark:text-emerald-300 font-mono tabular-nums">
+                      {displayDistanceKm.toFixed(1)} km ·{' '}
+                      {displayEtaMinutes === 0
+                        ? 'Arriving now'
+                        : `~${displayEtaMinutes} min ETA`}
+                    </p>
+                  </div>
                 </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-emerald-950 dark:text-emerald-100">
-                    Bus {approachingAlert.busNo} — {t.approachingAlertPrefix}{' '}
-                    {approachingAlert.stopLabel}
-                  </p>
-                  <p className="text-xs text-emerald-800 dark:text-emerald-300 font-mono tabular-nums">
-                    {approachingAlert.distanceKm < 1
-                      ? `${Math.round(approachingAlert.distanceKm * 1000)} m`
-                      : `${approachingAlert.distanceKm.toFixed(1)} km`}{' '}
-                    ·{' '}
-                    {approachingAlert.etaMinutes === 0
-                      ? 'Arriving now'
-                      : `~${approachingAlert.etaMinutes} min ETA`}
-                  </p>
-                </div>
+                {onDismissApproachingAlert && (
+                  <button
+                    type="button"
+                    onClick={onDismissApproachingAlert}
+                    aria-label={t.close}
+                    className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200/60 dark:hover:bg-emerald-900 cursor-pointer shrink-0"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
               </div>
-              {onDismissApproachingAlert && (
-                <button
-                  type="button"
-                  onClick={onDismissApproachingAlert}
-                  aria-label={t.close}
-                  className="min-w-[36px] min-h-[36px] rounded-lg flex items-center justify-center text-emerald-800 dark:text-emerald-200 hover:bg-emerald-200/60 dark:hover:bg-emerald-900 cursor-pointer shrink-0"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          )}
+            );
+          })()}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
             <section className="lg:col-span-5 flex flex-col gap-4">
@@ -1283,6 +1308,9 @@ export function UserPortal({
                   <input
                     id="track-route-search"
                     type="text"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={routeQuery}
                     onChange={(e) =>
                       setRouteQuery(applyKannadaInput(e.target.value))
@@ -1304,7 +1332,7 @@ export function UserPortal({
 
                 <div className="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-start gap-2 text-xs text-slate-600 dark:text-slate-400">
                   <MapPin className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
-                  <div>
+                  <div className="min-w-0">
                     {userLocation ? (
                       <span>
                         <strong className="text-slate-900 dark:text-white">
@@ -1315,8 +1343,8 @@ export function UserPortal({
                     ) : (
                       <span>
                         {lang === 'kn'
-                          ? 'ನೇರ ETA ಗಾಗಿ ಮೇಲಿನ "ನನ್ನ GPS" ಒತ್ತಿ ಅಥವಾ ನಕ್ಷೆಯಲ್ಲಿ ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಗುರುತಿಸಿ.'
-                          : 'Tap My GPS above or click anywhere on the map to place your location for live ETA calculation.'}
+                          ? 'ನೇರ ETA ಗಾಗಿ "ನನ್ನ GPS" ಒತ್ತಿ ಅಥವಾ ಬಸ್ ಟ್ರ್ಯಾಕ್ ಮಾಡಿ "ಕೈಯಾರೆ ಸ್ಥಳ" ಬಳಸಿ.'
+                          : 'Tap My GPS, or track a bus and click Manual Location to set your spot on the map.'}
                       </span>
                     )}
                   </div>
@@ -1424,10 +1452,12 @@ export function UserPortal({
                                   if (isTracked) {
                                     setTrackedBusId(null);
                                     setSelectedBusId(null);
+                                    setManualPickMode(false);
                                   } else {
                                     setTrackedBusId(bus.driverId);
                                     setSelectedBusId(bus.driverId);
                                     setFocusLatLng({ lat: bus.lat, lng: bus.lng });
+                                    setManualPickMode(false);
                                   }
                                 }}
                                 className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
@@ -1443,12 +1473,8 @@ export function UserPortal({
                               </button>
 
                               {isTracked && (
-                                <div className="text-right">
-                                  {!userLocation ? (
-                                    <div className="font-mono text-xs font-semibold text-slate-500 dark:text-slate-400">
-                                      Set pin
-                                    </div>
-                                  ) : roadRouteLoading && !roadRoute ? (
+                                <div className="text-right flex flex-col items-end gap-1.5">
+                                  {!userLocation ? null : roadRouteLoading && !roadRoute ? (
                                     <div className="font-mono text-xs font-semibold text-blue-600 dark:text-blue-400">
                                       {lang === 'kn' ? 'ಮಾರ್ಗ...' : 'Routing...'}
                                     </div>
@@ -1467,6 +1493,25 @@ export function UserPortal({
                                       Road N/A
                                     </div>
                                   )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setManualPickMode((prev) => !prev)
+                                    }
+                                    aria-pressed={manualPickMode}
+                                    className={`min-h-[30px] px-2.5 py-1 rounded-md border text-[11px] font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors ${
+                                      manualPickMode
+                                        ? 'border-blue-600 bg-blue-700 text-white dark:bg-blue-600 dark:border-blue-500'
+                                        : 'border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/50 text-blue-700 dark:text-blue-300'
+                                    }`}
+                                  >
+                                    <MapPin className="w-3 h-3" />
+                                    <span>
+                                      {manualPickMode
+                                        ? `${t.manualLocationBtn} (${t.cancelBtn})`
+                                        : t.manualLocationBtn}
+                                    </span>
+                                  </button>
                                 </div>
                               )}
                             </div>
@@ -1635,12 +1680,29 @@ export function UserPortal({
             </section>
 
             <section className="relative lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden h-[440px] sm:h-[540px] lg:h-[calc(100vh-132px)] min-h-[400px]">
-              {enrichedLiveBuses.length > 0 && !trackedBusId && (
-                <div className="pointer-events-none absolute top-3 left-14 right-3 z-[500] flex justify-center">
-                  <div className="bg-slate-900/90 dark:bg-slate-950/90 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-md border border-slate-700/70">
-                    {t.selectBusToTrackHint}
+              {manualPickMode ? (
+                <div className="absolute top-3 left-14 right-3 z-[500] flex justify-center pointer-events-none">
+                  <div className="pointer-events-auto bg-blue-700 dark:bg-blue-600 text-white text-xs font-semibold px-3.5 py-2 rounded-lg shadow-md border border-blue-500 flex items-center gap-2.5">
+                    <MapPin className="w-4 h-4 shrink-0" />
+                    <span>{t.tapMapToSetLocationHint}</span>
+                    <button
+                      type="button"
+                      onClick={() => setManualPickMode(false)}
+                      className="px-2 py-0.5 rounded-md bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      {t.cancelBtn}
+                    </button>
                   </div>
                 </div>
+              ) : (
+                enrichedLiveBuses.length > 0 &&
+                !trackedBusId && (
+                  <div className="pointer-events-none absolute top-3 left-14 right-3 z-[500] flex justify-center">
+                    <div className="bg-slate-900/90 dark:bg-slate-950/90 text-white text-xs font-medium px-3.5 py-2 rounded-lg shadow-md border border-slate-700/70">
+                      {t.selectBusToTrackHint}
+                    </div>
+                  </div>
+                )
               )}
               <LiveTransitMap
                 userLocation={userLocation}
@@ -1648,9 +1710,12 @@ export function UserPortal({
                 selectedBusId={selectedBusId}
                 roadRoute={roadRoute}
                 onSelectBus={(id) => setSelectedBusId(id)}
-                onMapClick={handleMapClickToSetUserPin}
+                onMapClick={
+                  manualPickMode ? handleMapClickToSetUserPin : undefined
+                }
                 focusLatLng={focusLatLng}
                 theme={theme}
+                className={manualPickMode ? 'mybus-map-pick' : ''}
               />
             </section>
           </div>
